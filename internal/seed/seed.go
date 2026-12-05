@@ -3,6 +3,8 @@ package seed
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -47,7 +49,11 @@ func LoadApps(manifestsDir string) ([]store.App, error) {
 
 	if strings.TrimSpace(manifestsDir) != "" {
 		entries, err := os.ReadDir(manifestsDir)
-		if err == nil {
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				return nil, fmt.Errorf("read manifests dir %q: %w", manifestsDir, err)
+			}
+		} else {
 			for _, e := range entries {
 				if e.IsDir() || !strings.HasSuffix(e.Name(), ".manifest.json") {
 					continue
@@ -60,7 +66,7 @@ func LoadApps(manifestsDir string) ([]store.App, error) {
 				if err := json.Unmarshal(raw, &mf); err != nil {
 					return nil, err
 				}
-				appID := strings.TrimSpace(mf.AppID)
+				appID := strings.ToLower(strings.TrimSpace(mf.AppID))
 				if appID == "" || strings.TrimSpace(mf.UpstreamURL) == "" {
 					continue
 				}
@@ -84,7 +90,7 @@ func LoadApps(manifestsDir string) ([]store.App, error) {
 				if mf.PublicMeta != nil {
 					pubMeta = store.SanitizeAppPublicMeta(*mf.PublicMeta)
 				}
-				byID[appID] = store.App{
+				app := store.App{
 					AppID:                  appID,
 					Name:                   mf.Name,
 					Description:            mf.Description,
@@ -104,6 +110,10 @@ func LoadApps(manifestsDir string) ([]store.App, error) {
 					PublicSortOrder:        sortOrder,
 					PublicMeta:             pubMeta,
 				}
+				if err := store.ValidateAndNormalizeApp(&app); err != nil {
+					return nil, fmt.Errorf("invalid manifest %s: %w", e.Name(), err)
+				}
+				byID[app.AppID] = app
 			}
 		}
 	}
@@ -136,14 +146,11 @@ func EnsureDefaultAppsAndSuperAdminGrants(ctx context.Context, st store.Store, m
 		registered = append(registered, saved)
 	}
 
-	users, err := st.ListUsers(ctx)
+	admins, err := st.ListSuperAdmins(ctx)
 	if err != nil {
 		return nil, err
 	}
-	for _, u := range users {
-		if u.GlobalRole != store.GlobalRoleSuperAdmin {
-			continue
-		}
+	for _, u := range admins {
 		for _, a := range registered {
 			if err := st.EnsureUserAppGrantIfAbsent(ctx, store.UserAppGrant{
 				UserID:            u.ID,

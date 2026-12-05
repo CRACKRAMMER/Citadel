@@ -11,8 +11,9 @@ import {
   ShieldCheck
 } from "lucide-react";
 import { api, type AuthMeResponse, type LauncherApp } from "../lib/api";
-import { useBranding } from "../lib/branding";
+import { sanitizeSafeUrl, useBranding } from "../lib/branding";
 import { useI18n } from "../lib/i18n";
+import { isSafeRelativePath } from "../lib/redirect";
 
 interface LauncherPageProps {
   me: AuthMeResponse;
@@ -213,47 +214,55 @@ export function LauncherPage({ me, onNavigate }: LauncherPageProps) {
                   className="mt-5 flex flex-wrap items-center gap-2.5 pt-4"
                   style={{ borderTop: "1px solid var(--border-subtle)" }}
                 >
-                  {app.allow_admin && app.admin_path ? (
-                    <a href={app.admin_path} className="citadel-btn-primary text-xs">
-                      <ShieldCheck className="h-3.5 w-3.5" />
-                      <span>{t("launcher.enterAdmin")}</span>
-                      <ArrowUpRight className="h-3.5 w-3.5" />
-                    </a>
-                  ) : app.allow_login && !app.admin_path ? (
-                    <a
-                      href={app.public_url}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="citadel-btn-primary text-xs"
-                    >
-                      <CheckCircle2 className="h-3.5 w-3.5" />
-                      <span>{t("launcher.openApp")}</span>
-                      <ExternalLink className="h-3.5 w-3.5" />
-                    </a>
-                  ) : (
-                    <span
-                      className="inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium"
-                      style={{
-                        backgroundColor: "var(--bg-surface-muted)",
-                        color: "var(--text-secondary)"
-                      }}
-                    >
-                      <Lock className="h-3.5 w-3.5" />
-                      <span>{t("launcher.noAdminAccess")}</span>
-                    </span>
-                  )}
+                  {(() => {
+                    const safeAdminPath = isSafeRelativePath(app.admin_path) ? app.admin_path : "";
+                    const safePublicUrl = sanitizeSafeUrl(app.public_url);
+                    return (
+                      <>
+                        {app.allow_admin && safeAdminPath ? (
+                          <a href={safeAdminPath} className="citadel-btn-primary text-xs">
+                            <ShieldCheck className="h-3.5 w-3.5" />
+                            <span>{t("launcher.enterAdmin")}</span>
+                            <ArrowUpRight className="h-3.5 w-3.5" />
+                          </a>
+                        ) : app.allow_login && !safeAdminPath && safePublicUrl ? (
+                          <a
+                            href={safePublicUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="citadel-btn-primary text-xs"
+                          >
+                            <CheckCircle2 className="h-3.5 w-3.5" />
+                            <span>{t("launcher.openApp")}</span>
+                            <ExternalLink className="h-3.5 w-3.5" />
+                          </a>
+                        ) : (
+                          <span
+                            className="inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium"
+                            style={{
+                              backgroundColor: "var(--bg-surface-muted)",
+                              color: "var(--text-secondary)"
+                            }}
+                          >
+                            <Lock className="h-3.5 w-3.5" />
+                            <span>{t("launcher.noAdminAccess")}</span>
+                          </span>
+                        )}
 
-                  {app.public_url && (
-                    <a
-                      href={app.public_url}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="citadel-btn-secondary text-xs"
-                    >
-                      <span>{t("launcher.visitPublic")}</span>
-                      <ExternalLink className="h-3.5 w-3.5" />
-                    </a>
-                  )}
+                        {safePublicUrl && (
+                          <a
+                            href={safePublicUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="citadel-btn-secondary text-xs"
+                          >
+                            <span>{t("launcher.visitPublic")}</span>
+                            <ExternalLink className="h-3.5 w-3.5" />
+                          </a>
+                        )}
+                      </>
+                    );
+                  })()}
                 </div>
               </section>
             );

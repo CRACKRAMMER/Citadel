@@ -456,33 +456,39 @@ export function UsersPage({ me }: UsersPageProps) {
                     </td>
                     <td>
                       <div className="flex flex-wrap gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => openGrantMatrix(u)}
-                          className="citadel-btn-secondary px-2.5 py-1 text-xs"
-                        >
-                          {t("users.actionGrants")}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleOpenReset(u)}
-                          className="citadel-btn-secondary px-2.5 py-1 text-xs"
-                        >
-                          <KeyRound className="h-3 w-3" />
-                          <span>{t("users.actionResetPw")}</span>
-                        </button>
-                        {!isSelf && (
-                          <button
-                            type="button"
-                            onClick={() => void handleToggleDisabled(u)}
-                            className={
-                              u.disabled
-                                ? "citadel-btn-secondary px-2.5 py-1 text-xs"
-                                : "citadel-btn-danger px-2.5 py-1 text-xs"
-                            }
-                          >
-                            {u.disabled ? t("users.actionEnable") : t("users.actionDisable")}
-                          </button>
+                        {(isSuperAdmin || (!isSelf && u.global_role === "user")) && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => openGrantMatrix(u)}
+                              className="citadel-btn-secondary px-2.5 py-1 text-xs"
+                            >
+                              {t("users.actionGrants")}
+                            </button>
+                            {!isSelf && (
+                              <button
+                                type="button"
+                                onClick={() => handleOpenReset(u)}
+                                className="citadel-btn-secondary px-2.5 py-1 text-xs"
+                              >
+                                <KeyRound className="h-3 w-3" />
+                                <span>{t("users.actionResetPw")}</span>
+                              </button>
+                            )}
+                            {!isSelf && (
+                              <button
+                                type="button"
+                                onClick={() => void handleToggleDisabled(u)}
+                                className={
+                                  u.disabled
+                                    ? "citadel-btn-secondary px-2.5 py-1 text-xs"
+                                    : "citadel-btn-danger px-2.5 py-1 text-xs"
+                                }
+                              >
+                                {u.disabled ? t("users.actionEnable") : t("users.actionDisable")}
+                              </button>
+                            )}
+                          </>
                         )}
                       </div>
                     </td>
@@ -497,7 +503,11 @@ export function UsersPage({ me }: UsersPageProps) {
       {/* Create User Dialog */}
       <ModalDialog
         open={createOpen}
-        onClose={() => setCreateOpen(false)}
+        onClose={() => {
+          setCreateOpen(false);
+          setNewPassword("");
+          setCreateError(null);
+        }}
         title={t("users.createDialogTitle", { brand: branding.name })}
         subtitle={t("users.createDialogSubtitle")}
       >
@@ -566,14 +576,20 @@ export function UsersPage({ me }: UsersPageProps) {
               className="citadel-input"
             >
               <option value="user">{t("users.roleOptUser")}</option>
-              <option value="admin">{t("users.roleOptAdmin", { brand: branding.name })}</option>
+              {isSuperAdmin && (
+                <option value="admin">{t("users.roleOptAdmin", { brand: branding.name })}</option>
+              )}
               {isSuperAdmin && <option value="super_admin">{t("users.roleOptSuper")}</option>}
             </select>
           </div>
           <div className="flex justify-end gap-2 pt-2">
             <button
               type="button"
-              onClick={() => setCreateOpen(false)}
+              onClick={() => {
+                setCreateOpen(false);
+                setNewPassword("");
+                setCreateError(null);
+              }}
               className="citadel-btn-secondary"
             >
               {t("common.cancel")}
@@ -589,7 +605,13 @@ export function UsersPage({ me }: UsersPageProps) {
       {/* Reset Password Dialog */}
       <ModalDialog
         open={Boolean(resetTarget)}
-        onClose={() => setResetTarget(null)}
+        onClose={() => {
+          setResetTarget(null);
+          setResetPasswordInput("");
+          setResetResultTemp(null);
+          setResetError(null);
+          setCopiedTemp(false);
+        }}
         title={t("users.resetDialogTitle", { email: resetTarget?.email ?? "" })}
         subtitle={t("users.resetDialogSubtitle")}
       >
@@ -613,7 +635,12 @@ export function UsersPage({ me }: UsersPageProps) {
             <div className="flex justify-end">
               <button
                 type="button"
-                onClick={() => setResetTarget(null)}
+                onClick={() => {
+                  setResetTarget(null);
+                  setResetPasswordInput("");
+                  setResetResultTemp(null);
+                  setCopiedTemp(false);
+                }}
                 className="citadel-btn-primary"
               >
                 {t("common.done")}
@@ -649,7 +676,11 @@ export function UsersPage({ me }: UsersPageProps) {
             <div className="flex justify-end gap-2">
               <button
                 type="button"
-                onClick={() => setResetTarget(null)}
+                onClick={() => {
+                  setResetTarget(null);
+                  setResetPasswordInput("");
+                  setResetError(null);
+                }}
                 className="citadel-btn-secondary"
               >
                 {t("common.cancel")}
@@ -754,7 +785,7 @@ export function UsersPage({ me }: UsersPageProps) {
                     </label>
 
                     <label
-                      className="flex cursor-pointer items-center justify-between rounded-lg p-2.5 text-xs"
+                      className={`flex items-center justify-between rounded-lg p-2.5 text-xs ${isSuperAdmin ? "cursor-pointer" : "cursor-not-allowed opacity-60"}`}
                       style={{
                         backgroundColor: "var(--bg-surface)",
                         border: "1px solid var(--border-subtle)"
@@ -764,6 +795,7 @@ export function UsersPage({ me }: UsersPageProps) {
                       <input
                         type="checkbox"
                         checked={draft.allow_admin}
+                        disabled={!isSuperAdmin}
                         onChange={(e) =>
                           setGrantDrafts((prev) => ({
                             ...prev,

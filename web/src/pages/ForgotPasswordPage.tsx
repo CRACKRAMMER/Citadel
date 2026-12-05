@@ -108,6 +108,9 @@ export function ForgotPasswordPage({ onNavigate }: ForgotPasswordPageProps) {
         code: cleanCode,
         new_password: newPassword
       });
+      setCode("");
+      setNewPassword("");
+      setShowPassword(false);
       setStep("done");
     } catch (err) {
       setError(localizeError(err, "forgot.err.confirmFailed", { brand: branding.name }));

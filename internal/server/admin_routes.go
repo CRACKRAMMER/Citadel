@@ -1,7 +1,9 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -14,6 +16,20 @@ import (
 	"github.com/go-webauthn/webauthn/protocol"
 	"github.com/google/uuid"
 )
+
+func (s *Server) revokeAllUserCredentials(ctx context.Context, userID uuid.UUID, now time.Time) {
+	_ = s.store.DeleteSessionsByUser(ctx, userID)
+	_ = s.store.RevokeOAuthTokensByUser(ctx, userID, now)
+	_ = s.store.DeleteOAuthCodesByUser(ctx, userID)
+	_ = s.store.RevokePATsByUser(ctx, userID, now)
+	s.auth.InvalidatePendingMFAByUser(userID)
+}
+
+func (s *Server) revokeExistingRequestSession(ctx context.Context, r *http.Request) {
+	if existing, err := s.auth.AuthenticateSession(ctx, r); err == nil && existing != nil && existing.Session != nil {
+		_ = s.store.DeleteSession(ctx, existing.Session.ID)
+	}
+}
 
 func (s *Server) handleAuthMe(w http.ResponseWriter, r *http.Request) {
 	p, err := s.auth.AuthenticateSession(r.Context(), r)
@@ -52,20 +68,26 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	email := strings.ToLower(strings.TrimSpace(req.Email))
-	if email == "" || req.Password == "" {
-		writeError(w, http.StatusBadRequest, "missing_credentials", "email and password are required")
+	if email == "" || req.Password == "" || len(email) > 254 || len(req.Password) > 128 {
+		writeError(w, http.StatusBadRequest, "missing_credentials", "valid email and password are required")
 		return
 	}
 	ipHash := s.auth.ClientIPHash(r)
-	if !s.auth.AllowRate("login_ip", ipHash, 20, 5*time.Minute) || !s.auth.AllowRate("login_email", email, 12, 5*time.Minute) {
+	if !s.auth.AllowRate("login_ip", ipHash, 20, 5*time.Minute) ||
+		!s.auth.AllowRate("login_ip_email", ipHash+":"+email, 12, 5*time.Minute) ||
+		!s.auth.AllowRate("login_email", email, 30, 5*time.Minute) {
 		writeError(w, http.StatusTooManyRequests, "rate_limited", "登录尝试过于频繁，请稍后再试")
 		return
 	}
 
 	outcome, err := s.auth.LoginWithPassword(r.Context(), email, req.Password, r)
 	if err != nil {
+		if !errors.Is(err, auth.ErrUnauthorized) {
+			writeInternalError(w, "login_failed", "登录服务暂时不可用，请稍后再试", err)
+			return
+		}
 		s.recordAudit(r.Context(), r, nil, "auth.login_failed", "", nil, map[string]any{
-			"email":  email,
+			"email":  truncateAuditStr(email, 254),
 			"reason": "invalid_credentials",
 		})
 		writeError(w, http.StatusUnauthorized, "invalid_credentials", "邮箱或密码错误")
@@ -82,6 +104,7 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.revokeExistingRequestSession(r.Context(), r)
 	s.auth.SetSessionCookie(w, r, outcome.CookieToken, outcome.Session.ExpiresAt)
 	s.recordAudit(r.Context(), r, &outcome.User, "auth.login_success", "", &outcome.User.ID, map[string]any{
 		"method": "password",
@@ -115,6 +138,10 @@ func (s *Server) handleAuthMFAVerify(w http.ResponseWriter, r *http.Request) {
 
 	outcome, err := s.auth.VerifyMFACode(r.Context(), req.MFAToken, req.Code, r)
 	if err != nil {
+		if errors.Is(err, auth.ErrRateLimited) {
+			writeError(w, http.StatusTooManyRequests, "rate_limited", "验证尝试过于频繁，请稍后再试")
+			return
+		}
 		s.recordAudit(r.Context(), r, nil, "auth.mfa_failed", "", nil, map[string]any{
 			"reason": err.Error(),
 		})
@@ -122,9 +149,10 @@ func (s *Server) handleAuthMFAVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.revokeExistingRequestSession(r.Context(), r)
 	s.auth.SetSessionCookie(w, r, outcome.CookieToken, outcome.Session.ExpiresAt)
 	s.recordAudit(r.Context(), r, &outcome.User, "auth.login_success", "", &outcome.User.ID, map[string]any{
-		"method": "password_totp",
+		"method": "mfa_totp",
 	})
 	writeJSON(w, http.StatusOK, map[string]any{
 		"authenticated": true,
@@ -145,7 +173,7 @@ func (s *Server) handlePasskeyLoginBegin(w http.ResponseWriter, r *http.Request)
 	}
 	var req passkeyBeginRequest
 	_ = decodeJSONPermissive(r, &req)
-	cid, assertion, err := s.auth.BeginPasskeyLogin(r.Context(), req.Email, r)
+	cid, assertion, err := s.auth.BeginPasskeyLogin(r.Context(), "", r)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "passkey_begin_failed", "无法发起 Passkey 登录")
 		return
@@ -179,11 +207,35 @@ func (s *Server) handlePasskeyLoginFinish(w http.ResponseWriter, r *http.Request
 	}
 	outcome, err := s.auth.FinishPasskeyLogin(r.Context(), req.CeremonyID, parsed, r)
 	if err != nil {
-		s.recordAudit(r.Context(), r, nil, "auth.passkey_failed", "", nil, nil)
-		writeError(w, http.StatusUnauthorized, "passkey_failed", "Passkey 验证失败")
+		switch {
+		case errors.Is(err, auth.ErrPasskeyUnknownCredential):
+			s.recordAudit(r.Context(), r, nil, "auth.passkey_failed", "", nil, map[string]any{"reason": "unknown_credential"})
+			writeError(w, http.StatusUnauthorized, "passkey_unknown_credential", "该 Passkey 凭证在服务端不存在或已被移除")
+		case errors.Is(err, auth.ErrPasskeyCloneDetected):
+			s.recordAudit(r.Context(), r, nil, "auth.passkey_clone_detected", "", nil, nil)
+			writeError(w, http.StatusUnauthorized, "passkey_clone_detected", "检测到异常验证器计数器，已拒绝登录")
+		case errors.Is(err, auth.ErrCeremonyExpired):
+			writeError(w, http.StatusUnauthorized, "passkey_ceremony_expired", "Passkey 登录挑战已过期，请重试")
+		default:
+			s.recordAudit(r.Context(), r, nil, "auth.passkey_failed", "", nil, nil)
+			writeError(w, http.StatusUnauthorized, "passkey_failed", "Passkey 验证失败")
+		}
 		return
 	}
 
+	if outcome.MFARequired {
+		s.recordAudit(r.Context(), r, &outcome.User, "auth.login_mfa_required", "", &outcome.User.ID, map[string]any{
+			"method": "passkey_no_uv",
+		})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"authenticated": false,
+			"mfa_required":  true,
+			"mfa_token":     outcome.MFAToken,
+		})
+		return
+	}
+
+	s.revokeExistingRequestSession(r.Context(), r)
 	s.auth.SetSessionCookie(w, r, outcome.CookieToken, outcome.Session.ExpiresAt)
 	s.recordAudit(r.Context(), r, &outcome.User, "auth.login_success", "", &outcome.User.ID, map[string]any{
 		"method": "passkey",
@@ -384,7 +436,7 @@ func (s *Server) handleAdminCreateUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "create_failed", err.Error())
+		writeInternalError(w, "create_failed", "创建用户失败，请稍后重试", err)
 		return
 	}
 
@@ -475,13 +527,28 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 		newDisabled = *req.Disabled
 	}
 
+	if target.GlobalRole == store.GlobalRoleSuperAdmin && (newRole != store.GlobalRoleSuperAdmin || newDisabled) {
+		superCount, cErr := s.store.CountSuperAdmins(r.Context())
+		if cErr != nil {
+			writeInternalError(w, "internal_error", "无法校验超级管理员数量", cErr)
+			return
+		}
+		if superCount <= 1 {
+			writeError(w, http.StatusBadRequest, "last_super_admin", "系统至少需保留一名处于启用状态的超级管理员")
+			return
+		}
+	}
+
 	if err := s.store.UpdateUserAdmin(r.Context(), target.ID, newName, newRole, newDisabled); err != nil {
-		writeError(w, http.StatusInternalServerError, "update_failed", err.Error())
+		writeInternalError(w, "update_failed", "更新用户信息失败", err)
 		return
 	}
-	if newDisabled {
-		_ = s.store.DeleteSessionsByUser(r.Context(), target.ID)
-		_ = s.store.RevokeOAuthTokensByUser(r.Context(), target.ID, time.Now().UTC())
+	now := time.Now().UTC()
+	if target.GlobalRole == store.GlobalRoleSuperAdmin && newRole != store.GlobalRoleSuperAdmin {
+		_ = s.store.RevokeAdminGrantsByUser(r.Context(), target.ID)
+		s.revokeAllUserCredentials(r.Context(), target.ID, now)
+	} else if newDisabled {
+		s.revokeAllUserCredentials(r.Context(), target.ID, now)
 	}
 
 	updated, _ := s.store.GetUserByID(r.Context(), target.ID)
@@ -504,6 +571,10 @@ func (s *Server) handleAdminResetUserPassword(w http.ResponseWriter, r *http.Req
 		writeError(w, http.StatusBadRequest, "invalid_id", "invalid user UUID")
 		return
 	}
+	if targetID == actor.ID {
+		writeError(w, http.StatusBadRequest, "self_reset_forbidden", "请在个人安全中心修改当前账号密码")
+		return
+	}
 	target, err := s.store.GetUserByID(r.Context(), targetID)
 	if err != nil || target == nil {
 		writeError(w, http.StatusNotFound, "not_found", "user not found")
@@ -521,7 +592,7 @@ func (s *Server) handleAdminResetUserPassword(w http.ResponseWriter, r *http.Req
 	if strings.TrimSpace(plain) == "" {
 		plain, err = crypto.GenerateHighEntropyPassword()
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "gen_failed", "failed to generate password")
+			writeInternalError(w, "gen_failed", "failed to generate password", err)
 			return
 		}
 		generated = true
@@ -532,11 +603,10 @@ func (s *Server) handleAdminResetUserPassword(w http.ResponseWriter, r *http.Req
 		return
 	}
 	if err := s.store.UpdateUserPassword(r.Context(), target.ID, hash); err != nil {
-		writeError(w, http.StatusInternalServerError, "update_failed", err.Error())
+		writeInternalError(w, "update_failed", "重置密码失败", err)
 		return
 	}
-	_ = s.store.DeleteSessionsByUser(r.Context(), target.ID)
-	_ = s.store.RevokeOAuthTokensByUser(r.Context(), target.ID, time.Now().UTC())
+	s.revokeAllUserCredentials(r.Context(), target.ID, time.Now().UTC())
 
 	s.recordAudit(r.Context(), r, actor, "user.password_reset", "", &target.ID, map[string]any{
 		"generated": generated,
@@ -572,6 +642,10 @@ func (s *Server) handleAdminUpsertGrant(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusForbidden, "forbidden", "仅 super_admin 可修改管理员或超级管理员的应用授权")
 		return
 	}
+	if actor.GlobalRole != store.GlobalRoleSuperAdmin && target.ID == actor.ID {
+		writeError(w, http.StatusForbidden, "forbidden", "管理员不能修改自身应用权限，请联系超级管理员")
+		return
+	}
 	app, err := s.store.GetAppByID(r.Context(), appID)
 	if err != nil || app == nil {
 		writeError(w, http.StatusNotFound, "app_not_found", "application not found")
@@ -594,15 +668,50 @@ func (s *Server) handleAdminUpsertGrant(w http.ResponseWriter, r *http.Request) 
 	}
 	if len(app.DefinedRoles) > 0 {
 		validRole := false
+		allowedPerms := make(map[string]struct{})
 		for _, dr := range app.DefinedRoles {
 			if dr.Role == appRole {
 				validRole = true
-				break
+			}
+			for _, perm := range dr.Permissions {
+				allowedPerms[strings.TrimSpace(perm)] = struct{}{}
 			}
 		}
 		if !validRole {
 			writeError(w, http.StatusBadRequest, "invalid_app_role", "selected app_role is not registered in this application's defined_roles")
 			return
+		}
+		if actor.GlobalRole != store.GlobalRoleSuperAdmin {
+			for _, cp := range customPerms {
+				if _, known := allowedPerms[cp]; !known {
+					writeError(w, http.StatusForbidden, "forbidden", "仅 super_admin 可授予未在应用角色中声明的自定义权限")
+					return
+				}
+			}
+		}
+	}
+
+	// Non-super_admin admins may only manage non-admin grants on apps where they themselves hold allow_admin.
+	if actor.GlobalRole != store.GlobalRoleSuperAdmin {
+		actorGrant, gErr := s.store.GetUserAppGrant(r.Context(), actor.ID, app.AppID)
+		if gErr != nil {
+			writeInternalError(w, "internal_error", "failed to verify actor app grant", gErr)
+			return
+		}
+		actorAccess := auth.EvaluateAppAccess(actor, app, actorGrant)
+		if !actorAccess.AllowAdmin {
+			writeError(w, http.StatusForbidden, "forbidden", "你没有该应用的管理权限")
+			return
+		}
+		if req.AllowAdmin || appRole == "admin" {
+			writeError(w, http.StatusForbidden, "forbidden", "仅 super_admin 可授予应用管理后台权限")
+			return
+		}
+		for _, cp := range customPerms {
+			if cp == "admin:*" || strings.HasPrefix(cp, "admin:") {
+				writeError(w, http.StatusForbidden, "forbidden", "仅 super_admin 可授予管理员通配权限")
+				return
+			}
 		}
 	}
 
@@ -616,7 +725,7 @@ func (s *Server) handleAdminUpsertGrant(w http.ResponseWriter, r *http.Request) 
 		GrantedBy:         &actor.ID,
 	})
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "grant_failed", err.Error())
+		writeInternalError(w, "grant_failed", "保存应用授权失败", err)
 		return
 	}
 
@@ -632,7 +741,7 @@ func (s *Server) handleAdminUpsertGrant(w http.ResponseWriter, r *http.Request) 
 func (s *Server) handleAdminListApps(w http.ResponseWriter, r *http.Request) {
 	apps, err := s.store.ListApps(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "failed to list apps")
+		writeInternalError(w, "internal_error", "failed to list apps", err)
 		return
 	}
 	type appWithHealth struct {
@@ -656,6 +765,10 @@ type updateAppPolicyRequest struct {
 
 func (s *Server) handleAdminUpdateAppPolicy(w http.ResponseWriter, r *http.Request) {
 	actor := principalFromContext(r.Context()).User
+	if actor.GlobalRole != store.GlobalRoleSuperAdmin {
+		writeError(w, http.StatusForbidden, "forbidden", "仅 super_admin 可修改应用登录与注册策略")
+		return
+	}
 	appID := strings.TrimSpace(chi.URLParam(r, "appID"))
 	var req updateAppPolicyRequest
 	if err := decodeJSON(r, &req); err != nil {
@@ -683,7 +796,7 @@ func (s *Server) handleAdminUpdateAppPolicy(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "update_failed", err.Error())
+		writeInternalError(w, "update_failed", "更新应用策略失败", err)
 		return
 	}
 
@@ -702,10 +815,14 @@ type updateAppPortalRequest struct {
 
 func (s *Server) handleAdminUpdateAppPortal(w http.ResponseWriter, r *http.Request) {
 	actor := principalFromContext(r.Context()).User
+	if actor.GlobalRole != store.GlobalRoleSuperAdmin {
+		writeError(w, http.StatusForbidden, "forbidden", "仅 super_admin 可修改应用门户展示配置")
+		return
+	}
 	appID := strings.TrimSpace(chi.URLParam(r, "appID"))
 	existing, err := s.store.GetAppByID(r.Context(), appID)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "lookup_failed", err.Error())
+		writeInternalError(w, "lookup_failed", "查询应用信息失败", err)
 		return
 	}
 	if existing == nil {
@@ -751,7 +868,7 @@ func (s *Server) handleAdminUpdateAppPortal(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "update_failed", err.Error())
+		writeInternalError(w, "update_failed", "更新门户配置失败", err)
 		return
 	}
 

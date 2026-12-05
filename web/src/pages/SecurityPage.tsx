@@ -26,6 +26,7 @@ import {
 } from "../lib/webauthn";
 import { useBranding } from "../lib/branding";
 import { useI18n } from "../lib/i18n";
+import { ModalDialog } from "../components/ModalDialog";
 
 interface SecurityPageProps {
   me: AuthMeResponse;
@@ -50,15 +51,21 @@ export function SecurityPage({ me, onRefreshMe }: SecurityPageProps) {
     qr_data_url: string;
     recovery_codes: string[];
   } | null>(null);
+  const [totpSetupPassword, setTotpSetupPassword] = useState("");
   const [totpCode, setTotpCode] = useState("");
   const [totpLoading, setTotpLoading] = useState(false);
-  const [regenVerify, setRegenVerify] = useState("");
+  const [regenPassword, setRegenPassword] = useState("");
+  const [regenCode, setRegenCode] = useState("");
   const [freshRecoveryCodes, setFreshRecoveryCodes] = useState<string[] | null>(null);
-  const [disableVerify, setDisableVerify] = useState("");
+  const [disablePassword, setDisablePassword] = useState("");
+  const [disableCode, setDisableCode] = useState("");
 
   // Passkeys
   const [passkeys, setPasskeys] = useState<PasskeySummary[]>([]);
   const [passkeyLabel, setPasskeyLabel] = useState("");
+  const [passkeyRegPassword, setPasskeyRegPassword] = useState("");
+  const [deletePasskeyTarget, setDeletePasskeyTarget] = useState<PasskeySummary | null>(null);
+  const [deletePasskeyPassword, setDeletePasskeyPassword] = useState("");
   const [passkeyBusy, setPasskeyBusy] = useState(false);
   const [caps, setCaps] = useState<WebAuthnCapabilities>({
     supported: false,
@@ -73,6 +80,7 @@ export function SecurityPage({ me, onRefreshMe }: SecurityPageProps) {
   const [pats, setPats] = useState<PATSummary[]>([]);
   const [availableApps, setAvailableApps] = useState<AppDefinition[]>([]);
   const [patName, setPatName] = useState("");
+  const [patPassword, setPatPassword] = useState("");
   const [patApps, setPatApps] = useState<string[]>(["*"]);
   const [patScopes, setPatScopes] = useState<string[]>(["read"]);
   const [patExpireDays, setPatExpireDays] = useState("90");
@@ -123,12 +131,14 @@ export function SecurityPage({ me, onRefreshMe }: SecurityPageProps) {
     }
   };
 
-  const handleSetupTOTP = async () => {
+  const handleSetupTOTP = async (e: FormEvent) => {
+    e.preventDefault();
     setError(null);
     setNotice(null);
     setTotpLoading(true);
     try {
-      const res = await api.securitySetupTOTP();
+      const res = await api.securitySetupTOTP(totpSetupPassword);
+      setTotpSetupPassword("");
       setTotpSetup(res);
       setTotpCode("");
     } catch (err) {
@@ -162,11 +172,13 @@ export function SecurityPage({ me, onRefreshMe }: SecurityPageProps) {
     setNotice(null);
     setTotpLoading(true);
     try {
-      const compact = regenVerify.replace(/\s+/g, "");
-      const payload = /^\d{6}$/.test(compact) ? { code: compact } : { password: regenVerify };
-      const res = await api.securityRegenerateRecoveryCodes(payload);
+      const res = await api.securityRegenerateRecoveryCodes({
+        password: regenPassword,
+        code: regenCode.trim()
+      });
       setFreshRecoveryCodes(res.recovery_codes ?? []);
-      setRegenVerify("");
+      setRegenPassword("");
+      setRegenCode("");
       setNotice(t("sec.totp.regenNotice"));
     } catch (err) {
       setError(localizeError(err, "sec.totp.errRegen"));
@@ -181,10 +193,12 @@ export function SecurityPage({ me, onRefreshMe }: SecurityPageProps) {
     setNotice(null);
     setTotpLoading(true);
     try {
-      const compact = disableVerify.replace(/\s+/g, "");
-      const payload = /^\d{6}$/.test(compact) ? { code: compact } : { password: disableVerify };
-      await api.securityDisableTOTP(payload);
-      setDisableVerify("");
+      await api.securityDisableTOTP({
+        password: disablePassword,
+        code: disableCode.trim()
+      });
+      setDisablePassword("");
+      setDisableCode("");
       setFreshRecoveryCodes(null);
       setNotice(t("sec.totp.disabledNotice"));
       await onRefreshMe();
@@ -202,7 +216,8 @@ export function SecurityPage({ me, onRefreshMe }: SecurityPageProps) {
     setPasskeyBusy(true);
     try {
       const begin = await api.securityRegisterPasskeyBegin(
-        passkeyLabel.trim() || t("sec.pk.defaultLabel")
+        passkeyLabel.trim() || t("sec.pk.defaultLabel"),
+        passkeyRegPassword
       );
       const publicKey = parseCreationOptions(begin.options);
       const cred = (await navigator.credentials.create({
@@ -215,6 +230,7 @@ export function SecurityPage({ me, onRefreshMe }: SecurityPageProps) {
       const serialized = serializeCredential(cred);
       await api.securityRegisterPasskeyFinish(begin.ceremony_id, serialized);
       setPasskeyLabel("");
+      setPasskeyRegPassword("");
       setNotice(t("sec.pk.createdNotice"));
       await Promise.all([loadAll(), onRefreshMe()]);
     } catch (err) {
@@ -228,15 +244,22 @@ export function SecurityPage({ me, onRefreshMe }: SecurityPageProps) {
     }
   };
 
-  const handleDeletePasskey = async (id: string) => {
+  const handleConfirmDeletePasskey = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!deletePasskeyTarget) return;
     setError(null);
     setNotice(null);
+    setPasskeyBusy(true);
     try {
-      await api.securityDeletePasskey(id);
+      await api.securityDeletePasskey(deletePasskeyTarget.id, deletePasskeyPassword);
+      setDeletePasskeyTarget(null);
+      setDeletePasskeyPassword("");
       setNotice(t("sec.pk.deletedNotice"));
       await Promise.all([loadAll(), onRefreshMe()]);
     } catch (err) {
       setError(localizeError(err, "sec.pk.errDelete"));
+    } finally {
+      setPasskeyBusy(false);
     }
   };
 
@@ -299,11 +322,13 @@ export function SecurityPage({ me, onRefreshMe }: SecurityPageProps) {
         name: patName.trim(),
         allowed_apps: patApps,
         scopes: patScopes,
-        expires_in_days: Number.isFinite(days) && days > 0 ? days : undefined
+        expires_in_days: Number.isFinite(days) && days > 0 ? days : undefined,
+        password: patPassword
       });
       setCreatedPlainPat(res.plain_token);
       setCopiedPat(false);
       setPatName("");
+      setPatPassword("");
       setNotice(t("sec.pat.createdNotice"));
       await loadAll();
     } catch (err) {
@@ -318,6 +343,7 @@ export function SecurityPage({ me, onRefreshMe }: SecurityPageProps) {
     setNotice(null);
     try {
       await api.securityRevokePAT(id);
+      setCreatedPlainPat(null);
       setNotice(t("sec.pat.revokedNotice"));
       await loadAll();
     } catch (err) {
@@ -417,19 +443,33 @@ export function SecurityPage({ me, onRefreshMe }: SecurityPageProps) {
 
           {!me.totp_enabled ? (
             !totpSetup ? (
-              <div className="space-y-3">
+              <form onSubmit={handleSetupTOTP} className="space-y-3">
                 <p className="text-xs" style={{ color: "var(--text-secondary)" }}>
                   {t("sec.totp.setupDesc")}
                 </p>
+                <div>
+                  <label htmlFor="totp-setup-pw" className="mb-1 block text-xs font-medium">
+                    {t("sec.totp.setupPasswordLabel")}
+                  </label>
+                  <input
+                    id="totp-setup-pw"
+                    type="password"
+                    autoComplete="current-password"
+                    required
+                    value={totpSetupPassword}
+                    onChange={(e) => setTotpSetupPassword(e.target.value)}
+                    placeholder={t("sec.totp.passwordPlaceholder")}
+                    className="citadel-input"
+                  />
+                </div>
                 <button
-                  type="button"
+                  type="submit"
                   disabled={totpLoading}
-                  onClick={() => void handleSetupTOTP()}
                   className="citadel-btn-primary text-xs"
                 >
                   {totpLoading ? t("sec.totp.generating") : t("sec.totp.generate")}
                 </button>
-              </div>
+              </form>
             ) : (
               <div className="space-y-4">
                 <div className="flex flex-wrap items-center gap-4">
@@ -463,6 +503,8 @@ export function SecurityPage({ me, onRefreshMe }: SecurityPageProps) {
                     <input
                       id="totp-enable-code"
                       type="text"
+                      inputMode="numeric"
+                      autoComplete="one-time-code"
                       required
                       value={totpCode}
                       onChange={(e) => setTotpCode(e.target.value)}
@@ -489,49 +531,67 @@ export function SecurityPage({ me, onRefreshMe }: SecurityPageProps) {
                 </div>
               )}
 
-              <form onSubmit={handleRegenerateRecovery} className="flex items-end gap-2">
-                <div className="flex-1">
-                  <label htmlFor="regen-verify" className="mb-1 block font-medium">
-                    {t("sec.totp.regenLabel")}
-                  </label>
+              <form onSubmit={handleRegenerateRecovery} className="space-y-2">
+                <div className="font-medium">{t("sec.totp.regenLabel")}</div>
+                <div className="grid gap-2 sm:grid-cols-2">
                   <input
-                    id="regen-verify"
-                    type="text"
+                    id="regen-password"
+                    type="password"
+                    autoComplete="current-password"
                     required
-                    value={regenVerify}
-                    onChange={(e) => setRegenVerify(e.target.value)}
-                    placeholder={t("sec.totp.verifyPlaceholder")}
+                    value={regenPassword}
+                    onChange={(e) => setRegenPassword(e.target.value)}
+                    placeholder={t("sec.totp.passwordPlaceholder")}
                     className="citadel-input"
+                  />
+                  <input
+                    id="regen-code"
+                    type="text"
+                    autoComplete="one-time-code"
+                    required
+                    value={regenCode}
+                    onChange={(e) => setRegenCode(e.target.value)}
+                    placeholder={t("sec.totp.codePlaceholder")}
+                    className="citadel-input font-mono"
                   />
                 </div>
                 <button
                   type="submit"
                   disabled={totpLoading}
-                  className="citadel-btn-secondary shrink-0 text-xs"
+                  className="citadel-btn-secondary text-xs"
                 >
                   {t("sec.totp.regenBtn")}
                 </button>
               </form>
 
-              <form onSubmit={handleDisableTOTP} className="flex items-end gap-2">
-                <div className="flex-1">
-                  <label htmlFor="disable-verify" className="mb-1 block font-medium">
-                    {t("sec.totp.disableLabel")}
-                  </label>
+              <form onSubmit={handleDisableTOTP} className="space-y-2">
+                <div className="font-medium">{t("sec.totp.disableLabel")}</div>
+                <div className="grid gap-2 sm:grid-cols-2">
                   <input
-                    id="disable-verify"
-                    type="text"
+                    id="disable-password"
+                    type="password"
+                    autoComplete="current-password"
                     required
-                    value={disableVerify}
-                    onChange={(e) => setDisableVerify(e.target.value)}
-                    placeholder={t("sec.totp.verifyPlaceholder")}
+                    value={disablePassword}
+                    onChange={(e) => setDisablePassword(e.target.value)}
+                    placeholder={t("sec.totp.passwordPlaceholder")}
                     className="citadel-input"
+                  />
+                  <input
+                    id="disable-code"
+                    type="text"
+                    autoComplete="one-time-code"
+                    required
+                    value={disableCode}
+                    onChange={(e) => setDisableCode(e.target.value)}
+                    placeholder={t("sec.totp.codePlaceholder")}
+                    className="citadel-input font-mono"
                   />
                 </div>
                 <button
                   type="submit"
                   disabled={totpLoading}
-                  className="citadel-btn-danger shrink-0 text-xs"
+                  className="citadel-btn-danger text-xs"
                 >
                   {t("sec.totp.disableBtn")}
                 </button>
@@ -570,8 +630,8 @@ export function SecurityPage({ me, onRefreshMe }: SecurityPageProps) {
         </div>
 
         {caps.supported ? (
-          <form onSubmit={handleRegisterPasskey} className="flex flex-wrap items-end gap-3">
-            <div className="min-w-60 flex-1">
+          <form onSubmit={handleRegisterPasskey} className="grid gap-3 sm:grid-cols-[1fr_1fr_auto] items-end">
+            <div>
               <label htmlFor="passkey-label" className="mb-1 block text-xs font-medium">
                 {t("sec.pk.label")}
               </label>
@@ -581,6 +641,21 @@ export function SecurityPage({ me, onRefreshMe }: SecurityPageProps) {
                 value={passkeyLabel}
                 onChange={(e) => setPasskeyLabel(e.target.value)}
                 placeholder={t("sec.pk.placeholder")}
+                className="citadel-input"
+              />
+            </div>
+            <div>
+              <label htmlFor="passkey-reg-pw" className="mb-1 block text-xs font-medium">
+                {t("sec.pk.passwordLabel")}
+              </label>
+              <input
+                id="passkey-reg-pw"
+                type="password"
+                autoComplete="current-password"
+                required
+                value={passkeyRegPassword}
+                onChange={(e) => setPasskeyRegPassword(e.target.value)}
+                placeholder={t("sec.totp.passwordPlaceholder")}
                 className="citadel-input"
               />
             </div>
@@ -615,7 +690,10 @@ export function SecurityPage({ me, onRefreshMe }: SecurityPageProps) {
                 </div>
                 <button
                   type="button"
-                  onClick={() => void handleDeletePasskey(pk.id)}
+                  onClick={() => {
+                    setDeletePasskeyPassword("");
+                    setDeletePasskeyTarget(pk);
+                  }}
                   className="citadel-btn-danger px-2.5 py-1 text-xs"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
@@ -724,8 +802,17 @@ export function SecurityPage({ me, onRefreshMe }: SecurityPageProps) {
               border: "1px solid color-mix(in srgb, var(--success) 35%, transparent)"
             }}
           >
-            <div className="font-semibold" style={{ color: "var(--success)" }}>
-              {t("sec.pat.createdBanner")}
+            <div className="flex items-center justify-between gap-2">
+              <div className="font-semibold" style={{ color: "var(--success)" }}>
+                {t("sec.pat.createdBanner")}
+              </div>
+              <button
+                type="button"
+                onClick={() => setCreatedPlainPat(null)}
+                className="citadel-btn-secondary px-2 py-0.5 text-[11px]"
+              >
+                {t("sec.pat.dismissBanner")}
+              </button>
             </div>
             <div className="flex items-center justify-between gap-2">
               <code className="font-mono text-sm break-all">{createdPlainPat}</code>
@@ -745,7 +832,7 @@ export function SecurityPage({ me, onRefreshMe }: SecurityPageProps) {
         )}
 
         <form onSubmit={handleCreatePAT} className="surface-muted p-4 space-y-3 text-xs">
-          <div className="grid gap-3 sm:grid-cols-2">
+          <div className="grid gap-3 sm:grid-cols-3">
             <div>
               <label htmlFor="pat-name" className="mb-1 block font-medium">
                 {t("sec.pat.nameLabel")}
@@ -771,6 +858,21 @@ export function SecurityPage({ me, onRefreshMe }: SecurityPageProps) {
                 max={3650}
                 value={patExpireDays}
                 onChange={(e) => setPatExpireDays(e.target.value)}
+                className="citadel-input"
+              />
+            </div>
+            <div>
+              <label htmlFor="pat-password" className="mb-1 block font-medium">
+                {t("sec.pat.passwordLabel")}
+              </label>
+              <input
+                id="pat-password"
+                type="password"
+                autoComplete="current-password"
+                required
+                value={patPassword}
+                onChange={(e) => setPatPassword(e.target.value)}
+                placeholder={t("sec.totp.passwordPlaceholder")}
                 className="citadel-input"
               />
             </div>
@@ -889,6 +991,54 @@ export function SecurityPage({ me, onRefreshMe }: SecurityPageProps) {
           </table>
         </div>
       </section>
+
+      <ModalDialog
+        open={Boolean(deletePasskeyTarget)}
+        onClose={() => {
+          setDeletePasskeyTarget(null);
+          setDeletePasskeyPassword("");
+        }}
+        title={t("sec.pk.deleteDialogTitle")}
+        subtitle={t("sec.pk.deleteDialogSubtitle")}
+      >
+        <form onSubmit={handleConfirmDeletePasskey} className="space-y-4">
+          {deletePasskeyTarget && (
+            <div className="surface-muted p-3 text-xs font-medium">
+              {deletePasskeyTarget.label || t("sec.pk.unnamed")}
+            </div>
+          )}
+          <div>
+            <label htmlFor="del-pk-pw" className="mb-1 block text-xs font-medium">
+              {t("sec.pk.passwordLabel")}
+            </label>
+            <input
+              id="del-pk-pw"
+              type="password"
+              autoComplete="current-password"
+              required
+              value={deletePasskeyPassword}
+              onChange={(e) => setDeletePasskeyPassword(e.target.value)}
+              placeholder={t("sec.totp.passwordPlaceholder")}
+              className="citadel-input"
+            />
+          </div>
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setDeletePasskeyTarget(null);
+                setDeletePasskeyPassword("");
+              }}
+              className="citadel-btn-secondary"
+            >
+              {t("common.cancel")}
+            </button>
+            <button type="submit" disabled={passkeyBusy} className="citadel-btn-danger">
+              {t("sec.pk.remove")}
+            </button>
+          </div>
+        </form>
+      </ModalDialog>
     </div>
   );
 }

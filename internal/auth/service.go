@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"path"
 	"strings"
 	"sync"
 	"time"
@@ -26,19 +27,27 @@ import (
 	"github.com/pquerna/otp/totp"
 )
 
-const SessionCookieName = "citadel_sid"
+const (
+	SessionCookieName       = "citadel_sid"
+	SecureSessionCookieName = "__Host-citadel_sid"
+)
 
 var (
-	ErrUnauthorized       = errors.New("authentication required")
-	ErrForbidden          = errors.New("insufficient permissions")
-	ErrInvalidMFACode     = errors.New("invalid verification or recovery code")
-	ErrTOTPAlreadyEnabled = errors.New("totp is already enabled")
+	ErrUnauthorized             = errors.New("authentication required")
+	ErrForbidden                = errors.New("insufficient permissions")
+	ErrInvalidMFACode           = errors.New("invalid verification or recovery code")
+	ErrTOTPAlreadyEnabled       = errors.New("totp is already enabled")
+	ErrRateLimited              = errors.New("rate limit exceeded")
+	ErrCeremonyExpired          = errors.New("passkey ceremony expired")
+	ErrPasskeyUnknownCredential = errors.New("passkey credential unknown")
+	ErrPasskeyCloneDetected     = errors.New("passkey authenticator clone detected")
 )
 
 const (
 	maxInMemoryChallenges = 4096
 	maxMFAChallengeTries  = 5
-	maxRateLimitBuckets   = 16384
+	maxPerRateBucket      = 4096
+	maxRateLimitBuckets   = 32768
 )
 
 type AppAccess struct {
@@ -68,6 +77,7 @@ type Principal struct {
 type mfaPending struct {
 	UserID    uuid.UUID
 	Attempts  int
+	CreatedAt time.Time
 	ExpiresAt time.Time
 }
 
@@ -85,47 +95,92 @@ type rateEntry struct {
 
 type RateLimiter struct {
 	mu      sync.Mutex
-	buckets map[string]rateEntry
+	buckets map[string]map[string]rateEntry
+	total   int
+	ops     uint64
 }
 
 func NewRateLimiter() *RateLimiter {
-	return &RateLimiter{buckets: make(map[string]rateEntry)}
+	return &RateLimiter{buckets: make(map[string]map[string]rateEntry)}
 }
 
-func (rl *RateLimiter) Allow(key string, limit int, window time.Duration) bool {
+func (rl *RateLimiter) Allow(bucket, subject string, limit int, window time.Duration) bool {
 	now := time.Now().UTC()
+	subjectKey := crypto.HashToken(subject)
+
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
-	if len(rl.buckets) > 2048 {
-		for k, v := range rl.buckets {
-			if now.After(v.reset) {
-				delete(rl.buckets, k)
+
+	rl.ops++
+	if rl.ops%256 == 0 || rl.total > 4096 {
+		for bName, bMap := range rl.buckets {
+			for k, v := range bMap {
+				if now.After(v.reset) {
+					delete(bMap, k)
+					rl.total--
+				}
+			}
+			if len(bMap) == 0 {
+				delete(rl.buckets, bName)
 			}
 		}
 	}
-	e, ok := rl.buckets[key]
+
+	bMap, exists := rl.buckets[bucket]
+	if !exists {
+		bMap = make(map[string]rateEntry)
+		rl.buckets[bucket] = bMap
+	}
+
+	e, ok := bMap[subjectKey]
 	if !ok || now.After(e.reset) {
-		if !ok && len(rl.buckets) >= maxRateLimitBuckets {
-			var oldestKey string
-			var oldestTime time.Time
-			for k, v := range rl.buckets {
-				if oldestKey == "" || v.reset.Before(oldestTime) {
-					oldestKey = k
-					oldestTime = v.reset
+		if !ok {
+			if len(bMap) >= maxPerRateBucket {
+				var oldestKey string
+				var oldestTime time.Time
+				for k, v := range bMap {
+					if oldestKey == "" || v.reset.Before(oldestTime) {
+						oldestKey = k
+						oldestTime = v.reset
+					}
+				}
+				if oldestKey != "" {
+					delete(bMap, oldestKey)
+					rl.total--
+				}
+			} else if rl.total >= maxRateLimitBuckets {
+				// Evict oldest within the largest bucket so one bucket cannot starve another.
+				var largestMap map[string]rateEntry
+				for _, m := range rl.buckets {
+					if len(m) > len(largestMap) {
+						largestMap = m
+					}
+				}
+				if largestMap != nil {
+					var oldestKey string
+					var oldestTime time.Time
+					for k, v := range largestMap {
+						if oldestKey == "" || v.reset.Before(oldestTime) {
+							oldestKey = k
+							oldestTime = v.reset
+						}
+					}
+					if oldestKey != "" {
+						delete(largestMap, oldestKey)
+						rl.total--
+					}
 				}
 			}
-			if oldestKey != "" {
-				delete(rl.buckets, oldestKey)
-			}
+			rl.total++
 		}
-		rl.buckets[key] = rateEntry{count: 1, reset: now.Add(window)}
+		bMap[subjectKey] = rateEntry{count: 1, reset: now.Add(window)}
 		return true
 	}
 	if e.count >= limit {
 		return false
 	}
 	e.count++
-	rl.buckets[key] = e
+	bMap[subjectKey] = e
 	return true
 }
 
@@ -135,7 +190,6 @@ type Service struct {
 
 	mu            sync.Mutex
 	mfaChallenges map[string]mfaPending
-	totpUsed      map[string]time.Time
 	regSessions   map[string]passkeyCeremony
 	loginSessions map[string]passkeyCeremony
 	rateLimiter   *RateLimiter
@@ -146,7 +200,6 @@ func NewService(cfg *config.Config, st store.Store) *Service {
 		cfg:           cfg,
 		store:         st,
 		mfaChallenges: make(map[string]mfaPending),
-		totpUsed:      make(map[string]time.Time),
 		regSessions:   make(map[string]passkeyCeremony),
 		loginSessions: make(map[string]passkeyCeremony),
 		rateLimiter:   NewRateLimiter(),
@@ -176,6 +229,24 @@ func parseSingleIP(raw string) string {
 	return ip.String()
 }
 
+func (s *Service) isTrustedProxyPeer(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	peerHost := strings.TrimSpace(r.RemoteAddr)
+	if host, _, err := net.SplitHostPort(peerHost); err == nil && host != "" {
+		peerHost = host
+	}
+	peerIP := net.ParseIP(peerHost)
+	if peerIP == nil {
+		return false
+	}
+	if s.cfg != nil {
+		return s.cfg.IsTrustedProxy(peerIP)
+	}
+	return peerIP.IsLoopback()
+}
+
 func (s *Service) ClientIP(r *http.Request) string {
 	if r == nil {
 		return ""
@@ -185,23 +256,30 @@ func (s *Service) ClientIP(r *http.Request) string {
 		peerHost = host
 	}
 	peerIP := net.ParseIP(peerHost)
-	trustedProxy := peerIP != nil && (peerIP.IsLoopback() || peerIP.IsPrivate())
 
-	if trustedProxy {
+	if s.isTrustedProxyPeer(r) {
 		if s.cfg != nil && s.cfg.TrustedIPHeader != "" {
 			if ip := parseSingleIP(r.Header.Get(s.cfg.TrustedIPHeader)); ip != "" {
 				return ip
 			}
-		}
-		if ip := parseSingleIP(r.Header.Get("X-Real-IP")); ip != "" {
-			return ip
+			// Do not fall back to spoofable headers when TrustedIPHeader is explicitly configured.
+			if peerIP != nil {
+				return peerIP.String()
+			}
+			return peerHost
 		}
 		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
 			parts := strings.Split(xff, ",")
 			for i := len(parts) - 1; i >= 0; i-- {
-				if ip := parseSingleIP(parts[i]); ip != "" {
-					return ip
+				ipStr := parseSingleIP(parts[i])
+				if ipStr == "" {
+					continue
 				}
+				ip := net.ParseIP(ipStr)
+				if s.cfg != nil && s.cfg.IsTrustedProxy(ip) {
+					continue
+				}
+				return ipStr
 			}
 		}
 	}
@@ -219,7 +297,7 @@ func (s *Service) ClientIPHash(r *http.Request) string {
 }
 
 func (s *Service) AllowRate(bucket, subject string, limit int, window time.Duration) bool {
-	return s.rateLimiter.Allow(bucket+":"+subject, limit, window)
+	return s.rateLimiter.Allow(bucket, subject, limit, window)
 }
 
 func (s *Service) cleanupExpiredLocked() {
@@ -227,11 +305,6 @@ func (s *Service) cleanupExpiredLocked() {
 	for k, v := range s.mfaChallenges {
 		if now.After(v.ExpiresAt) {
 			delete(s.mfaChallenges, k)
-		}
-	}
-	for k, exp := range s.totpUsed {
-		if now.After(exp) {
-			delete(s.totpUsed, k)
 		}
 	}
 	for k, v := range s.regSessions {
@@ -246,37 +319,81 @@ func (s *Service) cleanupExpiredLocked() {
 	}
 }
 
-// validateAndConsumeTOTP validates a 6-digit TOTP code and prevents single-window replay.
-func (s *Service) validateAndConsumeTOTP(userID uuid.UUID, secret, code string) bool {
-	trimmed := strings.TrimSpace(code)
-	if !totp.Validate(trimmed, secret) {
-		return false
-	}
-	key := userID.String() + ":" + crypto.HashToken(trimmed)
-	now := time.Now().UTC()
+// InvalidatePendingMFAByUser removes all pending MFA challenges and passkey ceremonies for a user.
+func (s *Service) InvalidatePendingMFAByUser(userID uuid.UUID) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if exp, used := s.totpUsed[key]; used && now.Before(exp) {
-		return false
-	}
-	if len(s.totpUsed) >= maxInMemoryChallenges {
-		s.cleanupExpiredLocked()
-		if len(s.totpUsed) >= maxInMemoryChallenges {
-			var oldestKey string
-			var oldestTime time.Time
-			for k, t := range s.totpUsed {
-				if oldestKey == "" || t.Before(oldestTime) {
-					oldestKey = k
-					oldestTime = t
-				}
-			}
-			if oldestKey != "" {
-				delete(s.totpUsed, oldestKey)
-			}
+	for k, v := range s.mfaChallenges {
+		if v.UserID == userID {
+			delete(s.mfaChallenges, k)
 		}
 	}
-	s.totpUsed[key] = now.Add(90 * time.Second)
-	return true
+	for k, v := range s.regSessions {
+		if v.UserID == userID {
+			delete(s.regSessions, k)
+		}
+	}
+	for k, v := range s.loginSessions {
+		if v.UserID == userID {
+			delete(s.loginSessions, k)
+		}
+	}
+}
+
+func totpAAD(userID uuid.UUID) []byte {
+	return []byte("citadel-totp-v1:" + userID.String())
+}
+
+func (s *Service) decryptTOTPSecret(userID uuid.UUID, enc []byte) (string, error) {
+	raw, err := crypto.DecryptBytesWithAAD(s.cfg.MasterKey[:], enc, totpAAD(userID))
+	if err == nil {
+		return string(raw), nil
+	}
+	// Legacy compatibility for rows encrypted prior to AAD binding.
+	raw, legacyErr := crypto.DecryptBytes(s.cfg.MasterKey[:], enc)
+	if legacyErr != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
+func matchingTOTPStep(secret, code string, now time.Time) (int64, bool) {
+	trimmed := strings.TrimSpace(code)
+	if len(trimmed) != 6 {
+		return 0, false
+	}
+	for i := 0; i < 6; i++ {
+		if trimmed[i] < '0' || trimmed[i] > '9' {
+			return 0, false
+		}
+	}
+	baseStep := now.UTC().Unix() / 30
+	opts := totp.ValidateOpts{
+		Period:    30,
+		Skew:      0,
+		Digits:    otp.DigitsSix,
+		Algorithm: otp.AlgorithmSHA1,
+	}
+	for _, delta := range []int64{-1, 0, 1} {
+		step := baseStep + delta
+		if step <= 0 {
+			continue
+		}
+		ok, err := totp.ValidateCustom(trimmed, secret, time.Unix(step*30, 0).UTC(), opts)
+		if err == nil && ok {
+			return step, true
+		}
+	}
+	return 0, false
+}
+
+// validateAndConsumeTOTP validates a 6-digit TOTP code and enforces monotonic DB-backed replay protection.
+func (s *Service) validateAndConsumeTOTP(ctx context.Context, userID uuid.UUID, secret, code string) (bool, error) {
+	step, ok := matchingTOTPStep(secret, code, time.Now().UTC())
+	if !ok {
+		return false, nil
+	}
+	return s.store.AdvanceTOTPStep(ctx, userID, step)
 }
 
 func evictOldestMFA(m map[string]mfaPending) {
@@ -313,38 +430,69 @@ func evictOldestCeremony(m map[string]passkeyCeremony) {
 	}
 }
 
+func (s *Service) issueMFAChallenge(u *store.User) (*LoginOutcome, error) {
+	mfaTok, _, _, err := crypto.GenerateRandomToken("mfa_", 24)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().UTC()
+	s.mu.Lock()
+	s.cleanupExpiredLocked()
+	evictOldestMFA(s.mfaChallenges)
+	s.mfaChallenges[crypto.HashToken(mfaTok)] = mfaPending{
+		UserID:    u.ID,
+		Attempts:  0,
+		CreatedAt: now,
+		ExpiresAt: now.Add(5 * time.Minute),
+	}
+	s.mu.Unlock()
+	return &LoginOutcome{
+		MFARequired: true,
+		MFAToken:    mfaTok,
+		User:        *u,
+	}, nil
+}
+
 // LoginWithPassword verifies credentials and returns either an MFA challenge or a completed session.
 func (s *Service) LoginWithPassword(ctx context.Context, email, password string, r *http.Request) (*LoginOutcome, error) {
-	u, err := s.store.GetUserByEmail(ctx, strings.TrimSpace(email))
-	if err != nil || u == nil || u.Disabled {
-		crypto.DummyVerifyPassword(password)
+	if len(password) == 0 || len(password) > 128 {
 		return nil, ErrUnauthorized
 	}
-	ok, err := crypto.VerifyPassword(password, u.PasswordHash)
-	if err != nil || !ok {
+	vctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	normEmail := strings.ToLower(strings.TrimSpace(email))
+	if normEmail == "" || len(normEmail) > 254 {
+		crypto.DummyVerifyPasswordCtx(vctx, password)
+		return nil, ErrUnauthorized
+	}
+
+	u, err := s.store.GetUserByEmail(ctx, normEmail)
+	if err != nil {
+		return nil, err
+	}
+	if u == nil || u.Disabled {
+		crypto.DummyVerifyPasswordCtx(vctx, password)
+		return nil, ErrUnauthorized
+	}
+	ok, err := crypto.VerifyPasswordCtx(vctx, password, u.PasswordHash)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			return nil, err
+		}
+		return nil, ErrUnauthorized
+	}
+	if !ok {
 		return nil, ErrUnauthorized
 	}
 
 	totpRec, err := s.store.GetTOTP(ctx, u.ID)
-	if err == nil && totpRec != nil && totpRec.Enabled {
-		mfaTok, _, _, err := crypto.GenerateRandomToken("mfa_", 24)
-		if err != nil {
-			return nil, err
-		}
-		s.mu.Lock()
-		s.cleanupExpiredLocked()
-		evictOldestMFA(s.mfaChallenges)
-		s.mfaChallenges[crypto.HashToken(mfaTok)] = mfaPending{
-			UserID:    u.ID,
-			Attempts:  0,
-			ExpiresAt: time.Now().UTC().Add(5 * time.Minute),
-		}
-		s.mu.Unlock()
-		return &LoginOutcome{
-			MFARequired: true,
-			MFAToken:    mfaTok,
-			User:        *u,
-		}, nil
+	if err != nil {
+		// Fail closed: never bypass MFA if TOTP state lookup fails.
+		return nil, err
+	}
+	if totpRec != nil && totpRec.Enabled {
+		return s.issueMFAChallenge(u)
 	}
 
 	return s.IssueSessionOutcome(ctx, u, false, r)
@@ -373,35 +521,43 @@ func (s *Service) VerifyMFACode(ctx context.Context, mfaToken, code string, r *h
 		return nil, ErrUnauthorized
 	}
 
+	if !s.AllowRate("mfa_user", pend.UserID.String(), 10, 15*time.Minute) {
+		return nil, ErrRateLimited
+	}
+
 	u, err := s.store.GetUserByID(ctx, pend.UserID)
-	if err != nil || u == nil || u.Disabled {
+	if err != nil || u == nil || u.Disabled || u.UpdatedAt.After(pend.CreatedAt) {
+		s.mu.Lock()
+		delete(s.mfaChallenges, hashKey)
+		s.mu.Unlock()
 		return nil, ErrUnauthorized
 	}
 
 	rec, err := s.store.GetTOTP(ctx, u.ID)
 	if err != nil || rec == nil || !rec.Enabled {
+		s.mu.Lock()
+		delete(s.mfaChallenges, hashKey)
+		s.mu.Unlock()
 		return nil, ErrUnauthorized
 	}
 
-	secretBytes, err := crypto.DecryptBytes(s.cfg.MasterKey[:], rec.EncryptedSecret)
+	secret, err := s.decryptTOTPSecret(u.ID, rec.EncryptedSecret)
 	if err != nil {
 		return nil, err
 	}
 
 	trimmed := strings.TrimSpace(code)
-	valid := s.validateAndConsumeTOTP(u.ID, string(secretBytes), trimmed)
-	usedRecovery := false
-	matchedIdx := -1
-	if !valid {
+	step, isTOTP := matchingTOTPStep(secret, trimmed, now)
+	recoveryNormHash := ""
+	if !isTOTP {
 		norm := crypto.HashToken(crypto.NormalizeRecoveryCode(trimmed))
-		for idx, h := range rec.RecoveryCodeHashes {
+		for _, h := range rec.RecoveryCodeHashes {
 			if subtle.ConstantTimeCompare([]byte(h), []byte(norm)) == 1 {
-				matchedIdx = idx
-				usedRecovery = true
+				recoveryNormHash = norm
 				break
 			}
 		}
-		if !usedRecovery {
+		if recoveryNormHash == "" {
 			s.mu.Lock()
 			if cur, still := s.mfaChallenges[hashKey]; still && cur.Attempts >= maxMFAChallengeTries {
 				delete(s.mfaChallenges, hashKey)
@@ -411,7 +567,7 @@ func (s *Service) VerifyMFACode(ctx context.Context, mfaToken, code string, r *h
 		}
 	}
 
-	// Atomically consume the MFA challenge so concurrent requests cannot succeed twice.
+	// Atomically consume the MFA challenge before advancing step / consuming recovery code.
 	s.mu.Lock()
 	_, stillPending := s.mfaChallenges[hashKey]
 	delete(s.mfaChallenges, hashKey)
@@ -420,37 +576,68 @@ func (s *Service) VerifyMFACode(ctx context.Context, mfaToken, code string, r *h
 		return nil, ErrUnauthorized
 	}
 
-	if usedRecovery {
-		updated := make([]string, 0, len(rec.RecoveryCodeHashes)-1)
-		updated = append(updated, rec.RecoveryCodeHashes[:matchedIdx]...)
-		updated = append(updated, rec.RecoveryCodeHashes[matchedIdx+1:]...)
-		rec.RecoveryCodeHashes = updated
-		if err := s.store.UpsertTOTP(ctx, *rec); err != nil {
+	if isTOTP {
+		advanced, err := s.store.AdvanceTOTPStep(ctx, u.ID, step)
+		if err != nil {
 			return nil, err
+		}
+		if !advanced {
+			return nil, ErrInvalidMFACode
+		}
+	} else {
+		consumed, err := s.store.ConsumeRecoveryCode(ctx, u.ID, recoveryNormHash)
+		if err != nil {
+			return nil, err
+		}
+		if !consumed {
+			return nil, ErrInvalidMFACode
 		}
 	}
 
 	return s.IssueSessionOutcome(ctx, u, true, r)
 }
 
-// VerifyUserTOTPOrPassword validates either current password or TOTP code for sensitive account operations.
-func (s *Service) VerifyUserTOTPOrPassword(ctx context.Context, u *store.User, password, totpCode string) (bool, error) {
-	if strings.TrimSpace(password) != "" {
-		ok, err := crypto.VerifyPassword(password, u.PasswordHash)
-		if err == nil && ok {
-			return true, nil
-		}
+// VerifyCurrentPassword verifies the user's current password for sensitive step-up operations.
+func (s *Service) VerifyCurrentPassword(ctx context.Context, u *store.User, password string) (bool, error) {
+	if u == nil || len(password) == 0 || len(password) > 128 {
+		return false, nil
 	}
-	if strings.TrimSpace(totpCode) != "" {
-		rec, err := s.store.GetTOTP(ctx, u.ID)
-		if err == nil && rec != nil && rec.Enabled {
-			raw, err := crypto.DecryptBytes(s.cfg.MasterKey[:], rec.EncryptedSecret)
-			if err == nil && s.validateAndConsumeTOTP(u.ID, string(raw), totpCode) {
-				return true, nil
-			}
-		}
+	vctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	return crypto.VerifyPasswordCtx(vctx, password, u.PasswordHash)
+}
+
+// VerifyTOTPDisableStepUp requires BOTH a valid current password AND a valid TOTP or recovery code.
+func (s *Service) VerifyTOTPDisableStepUp(ctx context.Context, u *store.User, password, code string) (bool, error) {
+	if u == nil || strings.TrimSpace(code) == "" {
+		return false, nil
 	}
-	return false, nil
+	pwdOK, err := s.VerifyCurrentPassword(ctx, u, password)
+	if err != nil {
+		return false, err
+	}
+	if !pwdOK {
+		return false, nil
+	}
+	rec, err := s.store.GetTOTP(ctx, u.ID)
+	if err != nil {
+		return false, err
+	}
+	if rec == nil || !rec.Enabled {
+		return false, nil
+	}
+	secret, err := s.decryptTOTPSecret(u.ID, rec.EncryptedSecret)
+	if err != nil {
+		return false, err
+	}
+	trimmed := strings.TrimSpace(code)
+	if ok, err := s.validateAndConsumeTOTP(ctx, u.ID, secret, trimmed); err != nil {
+		return false, err
+	} else if ok {
+		return true, nil
+	}
+	norm := crypto.HashToken(crypto.NormalizeRecoveryCode(trimmed))
+	return s.store.ConsumeRecoveryCode(ctx, u.ID, norm)
 }
 
 func (s *Service) IssueSessionOutcome(ctx context.Context, u *store.User, mfaVerified bool, r *http.Request) (*LoginOutcome, error) {
@@ -489,10 +676,34 @@ func (s *Service) IssueSessionOutcome(ctx context.Context, u *store.User, mfaVer
 	}, nil
 }
 
+func (s *Service) isSecureCookieRequest(r *http.Request) bool {
+	if s.cfg != nil && s.cfg.IsSecureCookie() {
+		return true
+	}
+	if r != nil && r.TLS != nil {
+		return true
+	}
+	if r != nil && s.isTrustedProxyPeer(r) && strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+		return true
+	}
+	return false
+}
+
+func (s *Service) SessionCookieNameForRequest(r *http.Request) string {
+	if s.isSecureCookieRequest(r) {
+		return SecureSessionCookieName
+	}
+	return SessionCookieName
+}
+
 func (s *Service) SetSessionCookie(w http.ResponseWriter, r *http.Request, plainToken string, expiresAt time.Time) {
-	isSecure := s.cfg.IsSecureCookie() || (r != nil && (r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")))
+	isSecure := s.isSecureCookieRequest(r)
+	name := SessionCookieName
+	if isSecure {
+		name = SecureSessionCookieName
+	}
 	http.SetCookie(w, &http.Cookie{
-		Name:     SessionCookieName,
+		Name:     name,
 		Value:    plainToken,
 		Path:     "/",
 		HttpOnly: true,
@@ -501,10 +712,23 @@ func (s *Service) SetSessionCookie(w http.ResponseWriter, r *http.Request, plain
 		Expires:  expiresAt,
 		MaxAge:   int(time.Until(expiresAt).Seconds()),
 	})
+	if isSecure {
+		// Clear legacy non-prefixed session cookie when operating under HTTPS.
+		http.SetCookie(w, &http.Cookie{
+			Name:     SessionCookieName,
+			Value:    "",
+			Path:     "/",
+			HttpOnly: true,
+			Secure:   true,
+			SameSite: http.SameSiteLaxMode,
+			MaxAge:   -1,
+			Expires:  time.Unix(0, 0).UTC(),
+		})
+	}
 }
 
 func (s *Service) ClearSessionCookie(w http.ResponseWriter, r *http.Request) {
-	isSecure := s.cfg.IsSecureCookie() || (r != nil && (r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")))
+	isSecure := s.isSecureCookieRequest(r)
 	http.SetCookie(w, &http.Cookie{
 		Name:     SessionCookieName,
 		Value:    "",
@@ -515,15 +739,36 @@ func (s *Service) ClearSessionCookie(w http.ResponseWriter, r *http.Request) {
 		MaxAge:   -1,
 		Expires:  time.Unix(0, 0).UTC(),
 	})
+	if isSecure {
+		http.SetCookie(w, &http.Cookie{
+			Name:     SecureSessionCookieName,
+			Value:    "",
+			Path:     "/",
+			HttpOnly: true,
+			Secure:   true,
+			SameSite: http.SameSiteLaxMode,
+			MaxAge:   -1,
+			Expires:  time.Unix(0, 0).UTC(),
+		})
+	}
 }
 
-// AuthenticateSession inspects the citadel_sid cookie and resolves active session + user.
+// AuthenticateSession inspects the active session cookie and resolves active session + user.
 func (s *Service) AuthenticateSession(ctx context.Context, r *http.Request) (*Principal, error) {
-	c, err := r.Cookie(SessionCookieName)
-	if err != nil || strings.TrimSpace(c.Value) == "" {
+	expectedName := s.SessionCookieNameForRequest(r)
+	var tokenVal string
+	matchCount := 0
+	for _, c := range r.Cookies() {
+		if c.Name == expectedName {
+			matchCount++
+			tokenVal = strings.TrimSpace(c.Value)
+		}
+	}
+	// Reject missing or duplicate session cookies to prevent cookie-tossing ambiguity.
+	if matchCount != 1 || tokenVal == "" {
 		return nil, ErrUnauthorized
 	}
-	sess, err := s.store.GetSessionByTokenHash(ctx, crypto.HashToken(strings.TrimSpace(c.Value)))
+	sess, err := s.store.GetSessionByTokenHash(ctx, crypto.HashToken(tokenVal))
 	if err != nil || sess == nil {
 		return nil, ErrUnauthorized
 	}
@@ -555,7 +800,7 @@ func (s *Service) VerifyCSRF(r *http.Request, p *Principal) bool {
 		return true
 	}
 	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
-		if !s.isAllowedSelfOrigin(origin, r) {
+		if !s.IsAllowedSelfOrigin(origin, r) {
 			return false
 		}
 	}
@@ -563,20 +808,24 @@ func (s *Service) VerifyCSRF(r *http.Request, p *Principal) bool {
 	return got != "" && subtle.ConstantTimeCompare([]byte(got), []byte(p.Session.CSRFSecret)) == 1
 }
 
-func (s *Service) isAllowedSelfOrigin(origin string, r *http.Request) bool {
+// IsAllowedSelfOrigin checks whether an Origin header matches Citadel's configured PublicURL
+// (or request host in DevMode / test environments).
+func (s *Service) IsAllowedSelfOrigin(origin string, r *http.Request) bool {
 	ou, err := url.Parse(origin)
 	if err != nil || ou.Scheme == "" || ou.Host == "" {
 		return false
 	}
 	orig := strings.ToLower(ou.Scheme + "://" + ou.Host)
-	if pu, err := url.Parse(s.cfg.PublicURL); err == nil && pu.Scheme != "" && pu.Host != "" {
-		if orig == strings.ToLower(pu.Scheme+"://"+pu.Host) {
-			return true
+	if s.cfg != nil {
+		if pu, err := url.Parse(s.cfg.PublicURL); err == nil && pu.Scheme != "" && pu.Host != "" {
+			if orig == strings.ToLower(pu.Scheme+"://"+pu.Host) {
+				return true
+			}
 		}
 	}
-	if r != nil && r.Host != "" {
+	if r != nil && r.Host != "" && (s.cfg == nil || s.cfg.DevMode || strings.TrimSpace(s.cfg.PublicURL) == "") {
 		scheme := "http"
-		if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+		if r.TLS != nil || (s.isTrustedProxyPeer(r) && strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")) {
 			scheme = "https"
 		}
 		if orig == strings.ToLower(scheme+"://"+r.Host) {
@@ -593,7 +842,11 @@ func (s *Service) brandName() string {
 // SetupTOTP generates a new encrypted TOTP secret, PNG QR DataURL, and 10 one-time recovery codes.
 // Refuses to overwrite an already-enabled TOTP configuration without explicit disable first.
 func (s *Service) SetupTOTP(ctx context.Context, u *store.User) (secret, otpauthURL, qrDataURL string, recoveryCodes []string, err error) {
-	if existing, lookupErr := s.store.GetTOTP(ctx, u.ID); lookupErr == nil && existing != nil && existing.Enabled {
+	existing, lookupErr := s.store.GetTOTP(ctx, u.ID)
+	if lookupErr != nil {
+		return "", "", "", nil, lookupErr
+	}
+	if existing != nil && existing.Enabled {
 		return "", "", "", nil, ErrTOTPAlreadyEnabled
 	}
 	key, err := totp.Generate(totp.GenerateOpts{
@@ -607,7 +860,7 @@ func (s *Service) SetupTOTP(ctx context.Context, u *store.User) (secret, otpauth
 	if err != nil {
 		return "", "", "", nil, err
 	}
-	enc, err := crypto.EncryptBytes(s.cfg.MasterKey[:], []byte(key.Secret()))
+	enc, err := crypto.EncryptBytesWithAAD(s.cfg.MasterKey[:], []byte(key.Secret()), totpAAD(u.ID))
 	if err != nil {
 		return "", "", "", nil, err
 	}
@@ -615,12 +868,15 @@ func (s *Service) SetupTOTP(ctx context.Context, u *store.User) (secret, otpauth
 	if err != nil {
 		return "", "", "", nil, err
 	}
-	if err := s.store.UpsertTOTP(ctx, store.TOTPRecord{
+	if err := s.store.UpsertPendingTOTP(ctx, store.TOTPRecord{
 		UserID:             u.ID,
 		EncryptedSecret:    enc,
 		RecoveryCodeHashes: hashes,
 		Enabled:            false,
 	}); err != nil {
+		if errors.Is(err, store.ErrTOTPAlreadyEnabled) {
+			return "", "", "", nil, ErrTOTPAlreadyEnabled
+		}
 		return "", "", "", nil, err
 	}
 	return key.Secret(), key.URL(), qrDataURL, codes, nil
@@ -641,19 +897,27 @@ func encodeTOTPQRDataURL(key *otp.Key) (string, error) {
 // EnableTOTP activates a pending TOTP configuration after validating a live 6-digit code.
 func (s *Service) EnableTOTP(ctx context.Context, userID uuid.UUID, code string) error {
 	rec, err := s.store.GetTOTP(ctx, userID)
-	if err != nil || rec == nil {
-		return fmt.Errorf("totp setup not initialized")
-	}
-	raw, err := crypto.DecryptBytes(s.cfg.MasterKey[:], rec.EncryptedSecret)
 	if err != nil {
 		return err
 	}
-	if !s.validateAndConsumeTOTP(userID, string(raw), code) {
-		return ErrInvalidMFACode
+	if rec == nil {
+		return fmt.Errorf("totp setup not initialized")
+	}
+	if rec.Enabled {
+		return ErrTOTPAlreadyEnabled
+	}
+	secret, err := s.decryptTOTPSecret(userID, rec.EncryptedSecret)
+	if err != nil {
+		return err
 	}
 	now := time.Now().UTC()
+	step, ok := matchingTOTPStep(secret, code, now)
+	if !ok {
+		return ErrInvalidMFACode
+	}
 	rec.Enabled = true
 	rec.VerifiedAt = &now
+	rec.LastUsedStep = step
 	return s.store.UpsertTOTP(ctx, *rec)
 }
 
@@ -703,6 +967,9 @@ func (s *Service) loadWebAuthnUser(ctx context.Context, u *store.User) (*webauth
 	for _, r := range records {
 		var c webauthn.Credential
 		if err := json.Unmarshal(r.CredentialJSON, &c); err == nil && len(c.ID) > 0 {
+			if r.SignCount > c.Authenticator.SignCount {
+				c.Authenticator.SignCount = r.SignCount
+			}
 			creds = append(creds, c)
 		}
 	}
@@ -782,7 +1049,7 @@ func (s *Service) FinishPasskeyRegistration(ctx context.Context, u *store.User, 
 	delete(s.regSessions, ceremonyID)
 	s.mu.Unlock()
 	if !ok || cer.UserID != u.ID || time.Now().UTC().After(cer.ExpiresAt) {
-		return nil, fmt.Errorf("passkey registration ceremony expired")
+		return nil, ErrCeremonyExpired
 	}
 
 	wa, err := s.newWebAuthn(r)
@@ -810,34 +1077,19 @@ func (s *Service) FinishPasskeyRegistration(ctx context.Context, u *store.User, 
 		SignCount:      cred.Authenticator.SignCount,
 		CreatedAt:      time.Now().UTC(),
 	}
-	if err := s.store.CreatePasskey(ctx, rec); err != nil {
+	if err := s.store.CreatePasskeyWithLimit(ctx, rec, 20); err != nil {
 		return nil, err
 	}
 	return &rec, nil
 }
 
-func (s *Service) BeginPasskeyLogin(ctx context.Context, email string, r *http.Request) (string, *protocol.CredentialAssertion, error) {
+func (s *Service) BeginPasskeyLogin(_ context.Context, _ string, r *http.Request) (string, *protocol.CredentialAssertion, error) {
 	wa, err := s.newWebAuthn(r)
 	if err != nil {
 		return "", nil, err
 	}
-	var (
-		assertion *protocol.CredentialAssertion
-		sess      *webauthn.SessionData
-		userID    uuid.UUID
-	)
-	if strings.TrimSpace(email) != "" {
-		u, uErr := s.store.GetUserByEmail(ctx, email)
-		if uErr == nil && u != nil && !u.Disabled {
-			if wu, lErr := s.loadWebAuthnUser(ctx, u); lErr == nil && len(wu.creds) > 0 {
-				assertion, sess, err = wa.BeginLogin(wu)
-				userID = u.ID
-			}
-		}
-	}
-	if assertion == nil && err == nil {
-		assertion, sess, err = wa.BeginDiscoverableLogin()
-	}
+	// Always use discoverable login without allowCredentials to prevent email/passkey enumeration.
+	assertion, sess, err := wa.BeginDiscoverableLogin()
 	if err != nil {
 		return "", nil, err
 	}
@@ -850,7 +1102,6 @@ func (s *Service) BeginPasskeyLogin(ctx context.Context, email string, r *http.R
 	s.cleanupExpiredLocked()
 	evictOldestCeremony(s.loginSessions)
 	s.loginSessions[cid] = passkeyCeremony{
-		UserID:    userID,
 		Session:   *sess,
 		ExpiresAt: time.Now().UTC().Add(5 * time.Minute),
 	}
@@ -865,7 +1116,7 @@ func (s *Service) FinishPasskeyLogin(ctx context.Context, ceremonyID string, par
 	delete(s.loginSessions, ceremonyID)
 	s.mu.Unlock()
 	if !ok || time.Now().UTC().After(cer.ExpiresAt) {
-		return nil, fmt.Errorf("passkey login ceremony expired")
+		return nil, ErrCeremonyExpired
 	}
 
 	wa, err := s.newWebAuthn(r)
@@ -874,49 +1125,55 @@ func (s *Service) FinishPasskeyLogin(ctx context.Context, ceremonyID string, par
 	}
 
 	var matchedUser *store.User
-	var cred *webauthn.Credential
+	var unknownCred bool
 
-	if cer.UserID != uuid.Nil {
-		u, err := s.store.GetUserByID(ctx, cer.UserID)
-		if err != nil || u == nil || u.Disabled {
-			return nil, ErrUnauthorized
+	cred, err := wa.ValidateDiscoverableLogin(func(rawID, _ []byte) (webauthn.User, error) {
+		uid, lookupErr := s.store.GetUserIDByCredentialID(ctx, rawID)
+		if lookupErr != nil {
+			return nil, lookupErr
 		}
-		wu, err := s.loadWebAuthnUser(ctx, u)
-		if err != nil {
-			return nil, err
+		if uid == nil {
+			unknownCred = true
+			return nil, ErrPasskeyUnknownCredential
 		}
-		cred, err = wa.ValidateLogin(wu, cer.Session, parsed)
-		if err != nil {
+		u, uErr := s.store.GetUserByID(ctx, *uid)
+		if uErr != nil {
+			return nil, uErr
+		}
+		if u == nil || u.Disabled {
 			return nil, ErrUnauthorized
 		}
 		matchedUser = u
+		return s.loadWebAuthnUser(ctx, u)
+	}, cer.Session, parsed)
+	if unknownCred {
+		return nil, ErrPasskeyUnknownCredential
+	}
+	if err != nil || matchedUser == nil || cred == nil {
+		return nil, ErrUnauthorized
+	}
+	if cred.Authenticator.CloneWarning {
+		return nil, ErrPasskeyCloneDetected
+	}
+
+	if credJSON, mErr := json.Marshal(cred); mErr == nil {
+		_ = s.store.UpdatePasskeyAfterLogin(ctx, cred.ID, credJSON, cred.Authenticator.SignCount, time.Now().UTC())
 	} else {
-		cred, err = wa.ValidateDiscoverableLogin(func(rawID, userHandle []byte) (webauthn.User, error) {
-			uid, lookupErr := s.store.GetUserIDByCredentialID(ctx, rawID)
-			if lookupErr != nil || uid == nil {
-				if parsedUUID, parseErr := uuid.FromBytes(userHandle); parseErr == nil {
-					uid = &parsedUUID
-				}
-			}
-			if uid == nil {
-				return nil, ErrUnauthorized
-			}
-			u, uErr := s.store.GetUserByID(ctx, *uid)
-			if uErr != nil || u == nil || u.Disabled {
-				return nil, ErrUnauthorized
-			}
-			matchedUser = u
-			return s.loadWebAuthnUser(ctx, u)
-		}, cer.Session, parsed)
-		if err != nil || matchedUser == nil {
-			return nil, ErrUnauthorized
+		_ = s.store.UpdatePasskeySignCount(ctx, cred.ID, cred.Authenticator.SignCount, time.Now().UTC())
+	}
+
+	// Only skip TOTP when the authenticator performed User Verification (biometric/PIN).
+	if !cred.Flags.UserVerified {
+		totpRec, totpErr := s.store.GetTOTP(ctx, matchedUser.ID)
+		if totpErr != nil {
+			return nil, totpErr
+		}
+		if totpRec != nil && totpRec.Enabled {
+			return s.issueMFAChallenge(matchedUser)
 		}
 	}
 
-	if cred != nil {
-		_ = s.store.UpdatePasskeySignCount(ctx, cred.ID, cred.Authenticator.SignCount, time.Now().UTC())
-	}
-	return s.IssueSessionOutcome(ctx, matchedUser, true, r)
+	return s.IssueSessionOutcome(ctx, matchedUser, cred.Flags.UserVerified, r)
 }
 
 // EvaluateAppAccess resolves effective login/admin authorization and permission list
@@ -981,6 +1238,37 @@ func EvaluateAppAccess(u *store.User, app *store.App, grant *store.UserAppGrant)
 	}
 }
 
+func sanitizeRelativeReturnURI(raw string) string {
+	if !strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "//") {
+		return "/"
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "" || u.Host != "" || u.User != nil {
+		return "/"
+	}
+	cleanPath := path.Clean(u.Path)
+	if !strings.HasPrefix(cleanPath, "/") {
+		return "/"
+	}
+	if cleanPath == "/oauth/logout" || strings.HasPrefix(cleanPath, "/oauth/logout/") ||
+		cleanPath == "/api" || strings.HasPrefix(cleanPath, "/api/") ||
+		cleanPath == "/internal" || strings.HasPrefix(cleanPath, "/internal/") {
+		return "/"
+	}
+	// Preserve trailing slash for directory paths like /blog/ or /play/
+	if strings.HasSuffix(u.Path, "/") && cleanPath != "/" {
+		cleanPath += "/"
+	}
+	out := cleanPath
+	if u.RawQuery != "" {
+		out += "?" + u.RawQuery
+	}
+	if u.Fragment != "" {
+		out += "#" + u.Fragment
+	}
+	return out
+}
+
 // SanitizeReturnURL guards against Open Redirect vulnerabilities while allowing
 // relative Citadel paths and (optionally) registered app public origins.
 func (s *Service) SanitizeReturnURL(ctx context.Context, raw string, allowAppOrigins bool) string {
@@ -997,24 +1285,17 @@ func (s *Service) SanitizeReturnURL(ctx context.Context, raw string, allowAppOri
 		return "/"
 	}
 	if strings.HasPrefix(rd, "/") {
-		if strings.HasPrefix(rd, "//") {
-			return "/"
-		}
-		return rd
+		return sanitizeRelativeReturnURI(rd)
 	}
 
 	u, err := url.Parse(rd)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
 		return "/"
 	}
 	targetOrigin := strings.ToLower(u.Scheme + "://" + u.Host)
 	if pu, err := url.Parse(s.cfg.PublicURL); err == nil && pu.Scheme != "" && pu.Host != "" {
 		if targetOrigin == strings.ToLower(pu.Scheme+"://"+pu.Host) {
-			uri := u.RequestURI()
-			if !strings.HasPrefix(uri, "/") || strings.HasPrefix(uri, "//") {
-				return "/"
-			}
-			return uri
+			return sanitizeRelativeReturnURI(u.RequestURI())
 		}
 	}
 	if allowAppOrigins {
@@ -1026,7 +1307,7 @@ func (s *Service) SanitizeReturnURL(ctx context.Context, raw string, allowAppOri
 				}
 				if au, err := url.Parse(a.PublicURL); err == nil && au.Scheme != "" && au.Host != "" {
 					if targetOrigin == strings.ToLower(au.Scheme+"://"+au.Host) {
-						return rd
+						return u.String()
 					}
 				}
 			}
@@ -1061,9 +1342,14 @@ func appendUnique(list []string, item string) []string {
 	return append(list, item)
 }
 
-func limitString(s string, maxLen int) string {
-	if len(s) <= maxLen {
+func limitString(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	s = strings.ToValidUTF8(s, "")
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
 		return s
 	}
-	return s[:maxLen]
+	return string(runes[:maxRunes])
 }

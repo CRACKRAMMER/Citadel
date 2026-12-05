@@ -1,4 +1,5 @@
 import { useBackground } from "../lib/background";
+import { toSafeCssUrl } from "../lib/branding";
 
 interface BackdropLayerProps {
   intensity?: "full" | "subtle";
@@ -75,11 +76,11 @@ export function BackdropLayer({ intensity = "full" }: BackdropLayerProps) {
         </svg>
       )}
 
-      {preset === "custom" && customImageUrl && (
+      {preset === "custom" && toSafeCssUrl(customImageUrl) && (
         <>
           <div
             className="citadel-backdrop-image"
-            style={{ backgroundImage: `url("${customImageUrl.replace(/"/g, "%22")}")` }}
+            style={{ backgroundImage: toSafeCssUrl(customImageUrl) }}
           />
           <div className="citadel-backdrop-scrim" />
         </>

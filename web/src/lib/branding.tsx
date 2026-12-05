@@ -57,22 +57,48 @@ function sanitizeBackgroundPreset(raw: unknown, hasCustomImage: boolean): Backgr
   return hasCustomImage ? "custom" : "minimal";
 }
 
-function sanitizeLogoUrl(raw: unknown): string {
+export function sanitizeSafeUrl(raw: unknown): string {
   if (typeof raw !== "string") return "";
   const trimmed = raw.trim();
   if (!trimmed || trimmed.length > 512) return "";
+  for (let i = 0; i < trimmed.length; i++) {
+    const code = trimmed.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return "";
+  }
+  if (/['"()\\<>;\s]/.test(trimmed)) return "";
   if (trimmed.startsWith("/")) {
-    return trimmed.startsWith("//") || trimmed.startsWith("/\\") ? "" : trimmed;
+    return trimmed.startsWith("//") ? "" : trimmed;
   }
   try {
     const parsed = new URL(trimmed);
-    if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+    if (
+      (parsed.protocol === "https:" || parsed.protocol === "http:") &&
+      parsed.host &&
+      !parsed.username &&
+      !parsed.password
+    ) {
       return parsed.toString();
     }
   } catch {
     return "";
   }
   return "";
+}
+
+export function toSafeCssUrl(raw: unknown): string | undefined {
+  const safe = sanitizeSafeUrl(raw);
+  if (!safe) return undefined;
+  const escaped = safe
+    .replace(/\\/g, "%5C")
+    .replace(/"/g, "%22")
+    .replace(/'/g, "%27")
+    .replace(/\(/g, "%28")
+    .replace(/\)/g, "%29");
+  return `url("${escaped}")`;
+}
+
+function sanitizeLogoUrl(raw: unknown): string {
+  return sanitizeSafeUrl(raw);
 }
 
 function normalizeBranding(input: Partial<BrandConfig> | null | undefined): BrandConfig {

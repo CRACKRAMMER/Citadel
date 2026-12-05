@@ -1,6 +1,7 @@
 package crypto
 
 import (
+	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/hmac"
@@ -42,14 +43,26 @@ const dummyArgon2Hash = "$argon2id$v=19$m=65536,t=3,p=4$AAAAAAAAAAAAAAAAAAAAAA$A
 
 const passwordAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#%^&*-_=+"
 
-func deriveArgon2ID(plain, salt []byte, timeCost, memoryKiB uint32, threads uint8, keyLen uint32) []byte {
-	argonSem <- struct{}{}
-	defer func() { <-argonSem }()
-	return argon2.IDKey(plain, salt, timeCost, memoryKiB, threads, keyLen)
+func deriveArgon2IDCtx(ctx context.Context, plain, salt []byte, timeCost, memoryKiB uint32, threads uint8, keyLen uint32) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	select {
+	case argonSem <- struct{}{}:
+		defer func() { <-argonSem }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return argon2.IDKey(plain, salt, timeCost, memoryKiB, threads, keyLen), nil
 }
 
 // HashPassword hashes plain using Argon2id and encodes a standard PHC string.
 func HashPassword(plain string) (string, error) {
+	return HashPasswordCtx(context.Background(), plain)
+}
+
+// HashPasswordCtx hashes plain using Argon2id while respecting context cancellation while waiting for the semaphore.
+func HashPasswordCtx(ctx context.Context, plain string) (string, error) {
 	if len(plain) < 8 {
 		return "", fmt.Errorf("password must be at least 8 characters")
 	}
@@ -60,7 +73,10 @@ func HashPassword(plain string) (string, error) {
 	if _, err := io.ReadFull(rand.Reader, salt); err != nil {
 		return "", fmt.Errorf("generate salt: %w", err)
 	}
-	hash := deriveArgon2ID([]byte(plain), salt, argonTime, argonMemoryKiB, argonThreads, argonKeyLen)
+	hash, err := deriveArgon2IDCtx(ctx, []byte(plain), salt, argonTime, argonMemoryKiB, argonThreads, argonKeyLen)
+	if err != nil {
+		return "", err
+	}
 	b64Salt := base64.RawStdEncoding.EncodeToString(salt)
 	b64Hash := base64.RawStdEncoding.EncodeToString(hash)
 	return fmt.Sprintf("$argon2id$v=%d$m=%d,t=%d,p=%d$%s$%s",
@@ -70,14 +86,26 @@ func HashPassword(plain string) (string, error) {
 // DummyVerifyPassword runs a constant-cost Argon2id derivation to mitigate account
 // enumeration via login timing side-channels.
 func DummyVerifyPassword(plain string) {
+	_ = DummyVerifyPasswordCtx(context.Background(), plain)
+}
+
+// DummyVerifyPasswordCtx runs a context-aware constant-cost Argon2id derivation.
+// It returns early for empty or >128-byte inputs to mirror VerifyPasswordCtx timing exactly.
+func DummyVerifyPasswordCtx(ctx context.Context, plain string) error {
 	if len(plain) == 0 || len(plain) > 128 {
-		plain = "dummy-password-padding"
+		return nil
 	}
-	_, _ = VerifyPassword(plain, dummyArgon2Hash)
+	_, err := VerifyPasswordCtx(ctx, plain, dummyArgon2Hash)
+	return err
 }
 
 // VerifyPassword verifies a plaintext password against a stored Argon2id PHC string in constant time.
 func VerifyPassword(plain, encoded string) (bool, error) {
+	return VerifyPasswordCtx(context.Background(), plain, encoded)
+}
+
+// VerifyPasswordCtx verifies a plaintext password against a stored Argon2id PHC string while honoring ctx cancellation.
+func VerifyPasswordCtx(ctx context.Context, plain, encoded string) (bool, error) {
 	if len(plain) == 0 || len(plain) > 128 {
 		return false, nil
 	}
@@ -127,8 +155,21 @@ func VerifyPassword(plain, encoded string) (bool, error) {
 	if len(expectedHash) == 0 || len(expectedHash) > maxArgonKeyLen {
 		return false, errors.New("invalid argon2id digest length")
 	}
-	candidate := deriveArgon2ID([]byte(plain), salt, iter, mem, threads, uint32(len(expectedHash)))
+	candidate, err := deriveArgon2IDCtx(ctx, []byte(plain), salt, iter, mem, threads, uint32(len(expectedHash)))
+	if err != nil {
+		return false, err
+	}
 	return subtle.ConstantTimeCompare(candidate, expectedHash) == 1, nil
+}
+
+// DeriveSubkey derives a 32-byte domain-separated subkey using HMAC-SHA256.
+func DeriveSubkey(secret []byte, domain string) [32]byte {
+	mac := hmac.New(sha256.New, secret)
+	mac.Write([]byte("citadel-kdf-v1\x00"))
+	mac.Write([]byte(domain))
+	var out [32]byte
+	copy(out[:], mac.Sum(nil))
+	return out
 }
 
 // DeriveMasterKey derives a 32-byte AES-256-GCM key from a 64-char hex key or passphrase.
@@ -153,6 +194,11 @@ func DeriveMasterKey(raw string) ([32]byte, error) {
 
 // EncryptBytes encrypts plain using AES-256-GCM with a random 12-byte nonce prepended.
 func EncryptBytes(key32, plain []byte) ([]byte, error) {
+	return EncryptBytesWithAAD(key32, plain, nil)
+}
+
+// EncryptBytesWithAAD encrypts plain using AES-256-GCM bound to optional AAD.
+func EncryptBytesWithAAD(key32, plain, aad []byte) ([]byte, error) {
 	if len(key32) != 32 {
 		return nil, fmt.Errorf("encryption key must be 32 bytes")
 	}
@@ -170,11 +216,16 @@ func EncryptBytes(key32, plain []byte) ([]byte, error) {
 	}
 	out := make([]byte, len(nonce))
 	copy(out, nonce)
-	return gcm.Seal(out, nonce, plain, nil), nil
+	return gcm.Seal(out, nonce, plain, aad), nil
 }
 
 // DecryptBytes decrypts a payload produced by EncryptBytes.
 func DecryptBytes(key32, cipherData []byte) ([]byte, error) {
+	return DecryptBytesWithAAD(key32, cipherData, nil)
+}
+
+// DecryptBytesWithAAD decrypts a payload produced by EncryptBytesWithAAD.
+func DecryptBytesWithAAD(key32, cipherData, aad []byte) ([]byte, error) {
 	if len(key32) != 32 {
 		return nil, fmt.Errorf("decryption key must be 32 bytes")
 	}
@@ -190,7 +241,7 @@ func DecryptBytes(key32, cipherData []byte) ([]byte, error) {
 	if len(cipherData) < ns+gcm.Overhead() {
 		return nil, errors.New("ciphertext too short")
 	}
-	return gcm.Open(nil, cipherData[:ns], cipherData[ns:], nil)
+	return gcm.Open(nil, cipherData[:ns], cipherData[ns:], aad)
 }
 
 // GenerateRandomToken generates a prefixed URL-safe token along with its SHA-256 hex digest and visible prefix.
@@ -296,55 +347,92 @@ type ForwardAuthClaims struct {
 	Name        string
 	GlobalRole  string
 	AppRole     string
+	AllowAdmin  bool
 	Permissions string
 }
 
-// SanitizeHeaderLine removes CR/LF characters so header values stay single-line.
+// SanitizeHeaderLine removes control characters (including CR/LF/NUL) so header values stay safe single-line.
 func SanitizeHeaderLine(v string) string {
-	r := strings.NewReplacer("\r", " ", "\n", " ")
-	return strings.TrimSpace(r.Replace(v))
+	var b strings.Builder
+	b.Grow(len(v))
+	for _, r := range v {
+		if r == '\r' || r == '\n' {
+			b.WriteByte(' ')
+			continue
+		}
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return strings.TrimSpace(b.String())
 }
 
-// ForwardAuthCanonicalPayload builds the exact v1 canonical string specified in PROTOCOL.md section 3.2.
+// ForwardAuthCanonicalPayload builds the v2 canonical string binding Name and AllowAdmin under HMAC.
 func ForwardAuthCanonicalPayload(c ForwardAuthClaims) string {
+	allowAdminStr := "false"
+	if c.AllowAdmin {
+		allowAdminStr = "true"
+	}
 	return strings.Join([]string{
-		"v1",
-		c.Timestamp,
-		c.AppID,
-		c.UserID,
-		c.Email,
-		c.GlobalRole,
-		c.AppRole,
-		c.Permissions,
+		"v2",
+		SanitizeHeaderLine(c.Timestamp),
+		SanitizeHeaderLine(c.AppID),
+		SanitizeHeaderLine(c.UserID),
+		SanitizeHeaderLine(c.Email),
+		SanitizeHeaderLine(c.Name),
+		SanitizeHeaderLine(c.GlobalRole),
+		SanitizeHeaderLine(c.AppRole),
+		allowAdminStr,
+		SanitizeHeaderLine(c.Permissions),
 	}, "\n")
 }
 
-// SignForwardAuth signs ForwardAuthClaims using HMAC-SHA256 and returns "v1=<hex>".
+// SignForwardAuth signs ForwardAuthClaims using HMAC-SHA256 and returns "v2=<hex>".
 func SignForwardAuth(secret string, claims ForwardAuthClaims) string {
+	if strings.TrimSpace(secret) == "" {
+		return ""
+	}
 	payload := ForwardAuthCanonicalPayload(claims)
 	mac := hmac.New(sha256.New, []byte(secret))
 	mac.Write([]byte(payload))
-	return "v1=" + hex.EncodeToString(mac.Sum(nil))
+	return "v2=" + hex.EncodeToString(mac.Sum(nil))
 }
 
-// VerifyForwardAuth validates timestamp freshness and HMAC-SHA256 signature for ForwardAuthClaims.
+func hasLineBreak(v string) bool {
+	return strings.ContainsAny(v, "\r\n")
+}
+
+// VerifyForwardAuth validates timestamp freshness and HMAC-SHA256 v2 signature for ForwardAuthClaims.
 func VerifyForwardAuth(secret string, claims ForwardAuthClaims, signature string, now time.Time, maxSkew time.Duration) error {
+	if strings.TrimSpace(secret) == "" {
+		return errors.New("forward auth HMAC secret is empty")
+	}
+	if maxSkew <= 0 {
+		return errors.New("invalid maxSkew")
+	}
 	if claims.UserID == "" || claims.Timestamp == "" || signature == "" || claims.AppID == "" {
 		return errors.New("missing required forward auth headers")
+	}
+	for _, f := range []string{
+		claims.Timestamp, claims.AppID, claims.UserID, claims.Email,
+		claims.Name, claims.GlobalRole, claims.AppRole, claims.Permissions,
+	} {
+		if hasLineBreak(f) {
+			return errors.New("invalid line break in forward auth header")
+		}
 	}
 	ts, err := strconv.ParseInt(claims.Timestamp, 10, 64)
 	if err != nil {
 		return errors.New("invalid X-Citadel-Timestamp")
 	}
-	diff := now.UTC().Unix() - ts
-	if diff < 0 {
-		diff = -diff
-	}
-	if diff > int64(maxSkew.Seconds()) {
+	skewSec := int64(maxSkew.Seconds())
+	nowSec := now.UTC().Unix()
+	if (ts > nowSec && ts-nowSec > skewSec) || (nowSec > ts && nowSec-ts > skewSec) {
 		return errors.New("stale X-Citadel-Timestamp")
 	}
 	expected := SignForwardAuth(secret, claims)
-	if !hmac.Equal([]byte(expected), []byte(strings.TrimSpace(signature))) {
+	if expected == "" || !hmac.Equal([]byte(expected), []byte(strings.TrimSpace(signature))) {
 		return errors.New("invalid X-Citadel-Signature")
 	}
 	return nil

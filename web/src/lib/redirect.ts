@@ -29,15 +29,33 @@ function normalizePathname(target: string): string {
   return clean;
 }
 
+function isForbiddenRelativePath(target: string): boolean {
+  try {
+    const parsed = new URL(target, "https://citadel.local");
+    const p = parsed.pathname;
+    return (
+      p === "/oauth/logout" ||
+      p.startsWith("/oauth/logout/") ||
+      p === "/api" ||
+      p.startsWith("/api/") ||
+      p === "/internal" ||
+      p.startsWith("/internal/")
+    );
+  } catch {
+    return true;
+  }
+}
+
 /**
  * Checks whether a target is a safe same-origin relative path
- * (single leading "/", never "//", no backslashes or control characters).
+ * (single leading "/", never "//", no backslashes, control chars, or forbidden paths).
  */
 export function isSafeRelativePath(target: string | null | undefined): boolean {
   if (!target) return false;
   const trimmed = target.trim();
   if (!trimmed.startsWith("/") || trimmed.startsWith("//")) return false;
-  return !hasUnsafeChars(trimmed);
+  if (hasUnsafeChars(trimmed)) return false;
+  return !isForbiddenRelativePath(trimmed);
 }
 
 /**
@@ -73,7 +91,11 @@ export function shouldHardRedirect(target: string | null | undefined): boolean {
   if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
     try {
       const parsed = new URL(trimmed);
-      return parsed.protocol === "http:" || parsed.protocol === "https:";
+      return (
+        (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+        !parsed.username &&
+        !parsed.password
+      );
     } catch {
       return false;
     }
@@ -115,7 +137,11 @@ export function resolvePostAuthTarget(
     if (trusted.startsWith("http://") || trusted.startsWith("https://")) {
       try {
         const parsed = new URL(trusted);
-        if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        if (
+          (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+          !parsed.username &&
+          !parsed.password
+        ) {
           return trusted;
         }
       } catch {
@@ -177,9 +203,9 @@ export function formatRedirectSummary(
   const full = formatDisplayRedirect(rawRd);
   if (!full || full === "/") return null;
 
-  if (full.startsWith("/oauth/authorize")) {
-    try {
-      const parsed = new URL(full, "https://citadel.local");
+  try {
+    const parsed = new URL(full, "https://citadel.local");
+    if (parsed.pathname === "/oauth/authorize") {
       const redirectUri = parsed.searchParams.get("redirect_uri")?.trim() ?? "";
       const clientId = parsed.searchParams.get("client_id")?.trim() ?? "";
 
@@ -202,10 +228,10 @@ export function formatRedirectSummary(
         const slug = clientId.replace(/^cit_app_/i, "");
         return { label: slug || clientId, full };
       }
-    } catch {
-      // fall through
+      return { label: "/oauth/authorize", full };
     }
-    return { label: "/oauth/authorize", full };
+  } catch {
+    // fall through
   }
 
   const cleanPath = full.split(/[?#]/, 1)[0] || full;

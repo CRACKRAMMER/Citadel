@@ -3,16 +3,19 @@ package mailer
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"html"
 	"io"
 	"log"
+	"mime"
 	"net"
 	"net/http"
 	"net/mail"
 	"net/smtp"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -224,16 +227,31 @@ type ResendMailer struct {
 	client  *http.Client
 }
 
+func newNoRedirectHTTPClient(client *http.Client) *http.Client {
+	if client == nil {
+		return &http.Client{
+			Timeout: 8 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+	}
+	cp := *client
+	if cp.CheckRedirect == nil {
+		cp.CheckRedirect = func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+	}
+	return &cp
+}
+
 // NewResend constructs a ResendMailer targeting https://api.resend.com by default.
 func NewResend(apiKey, from string, client *http.Client) *ResendMailer {
-	if client == nil {
-		client = &http.Client{Timeout: 8 * time.Second}
-	}
 	return &ResendMailer{
 		apiKey:  strings.TrimSpace(apiKey),
-		from:    strings.TrimSpace(from),
+		from:    crypto.SanitizeHeaderLine(from),
 		baseURL: "https://api.resend.com",
-		client:  client,
+		client:  newNoRedirectHTTPClient(client),
 	}
 }
 
@@ -272,6 +290,7 @@ func (r *ResendMailer) Send(ctx context.Context, msg Message) error {
 		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		return fmt.Errorf("resend status %d: %s", resp.StatusCode, strings.TrimSpace(string(snippet)))
 	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	return nil
 }
 
@@ -286,15 +305,12 @@ type CloudflareMailer struct {
 
 // NewCloudflare constructs a CloudflareMailer targeting Cloudflare's API by default.
 func NewCloudflare(accountID, apiToken, from string, client *http.Client) *CloudflareMailer {
-	if client == nil {
-		client = &http.Client{Timeout: 8 * time.Second}
-	}
 	return &CloudflareMailer{
 		accountID: strings.TrimSpace(accountID),
 		apiToken:  strings.TrimSpace(apiToken),
-		from:      strings.TrimSpace(from),
+		from:      crypto.SanitizeHeaderLine(from),
 		baseURL:   "https://api.cloudflare.com/client/v4",
-		client:    client,
+		client:    newNoRedirectHTTPClient(client),
 	}
 }
 
@@ -317,7 +333,7 @@ func (c *CloudflareMailer) Send(ctx context.Context, msg Message) error {
 	if err != nil {
 		return err
 	}
-	endpoint := fmt.Sprintf("%s/accounts/%s/email/sending/send", strings.TrimRight(c.baseURL, "/"), c.accountID)
+	endpoint := fmt.Sprintf("%s/accounts/%s/email/sending/send", strings.TrimRight(c.baseURL, "/"), url.PathEscape(c.accountID))
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(raw))
 	if err != nil {
 		return err
@@ -333,10 +349,11 @@ func (c *CloudflareMailer) Send(ctx context.Context, msg Message) error {
 		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		return fmt.Errorf("cloudflare email status %d: %s", resp.StatusCode, strings.TrimSpace(string(snippet)))
 	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	return nil
 }
 
-// SMTPMailer sends transactional emails via standard SMTP.
+// SMTPMailer sends transactional emails via standard SMTP with bounded timeouts and TLS enforcement.
 type SMTPMailer struct {
 	host string
 	port int
@@ -347,7 +364,16 @@ type SMTPMailer struct {
 
 func (s *SMTPMailer) Provider() string { return "smtp" }
 
-func (s *SMTPMailer) Send(_ context.Context, msg Message) error {
+func isLoopbackHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
+func (s *SMTPMailer) Send(ctx context.Context, msg Message) error {
 	to := crypto.SanitizeHeaderLine(msg.To)
 	subject := crypto.SanitizeHeaderLine(msg.Subject)
 	fromHeader := crypto.SanitizeHeaderLine(s.from)
@@ -367,16 +393,78 @@ func (s *SMTPMailer) Send(_ context.Context, msg Message) error {
 		port = 587
 	}
 	addr := net.JoinHostPort(s.host, fmt.Sprintf("%d", port))
-	var auth smtp.Auth
-	if s.user != "" {
-		auth = smtp.PlainAuth("", s.user, s.pass, s.host)
+
+	dialCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	deadline, _ := dialCtx.Deadline()
+
+	tlsCfg := &tls.Config{
+		ServerName: s.host,
+		MinVersion: tls.VersionTLS12,
 	}
+
+	var conn net.Conn
+	if port == 465 {
+		d := &tls.Dialer{
+			NetDialer: &net.Dialer{Timeout: 8 * time.Second},
+			Config:    tlsCfg,
+		}
+		conn, err = d.DialContext(dialCtx, "tcp", addr)
+	} else {
+		d := &net.Dialer{Timeout: 8 * time.Second}
+		conn, err = d.DialContext(dialCtx, "tcp", addr)
+	}
+	if err != nil {
+		return fmt.Errorf("smtp dial failed: %w", err)
+	}
+	_ = conn.SetDeadline(deadline)
+
+	client, err := smtp.NewClient(conn, s.host)
+	if err != nil {
+		_ = conn.Close()
+		return fmt.Errorf("smtp client init failed: %w", err)
+	}
+	defer client.Close()
+
+	if port != 465 {
+		if ok, _ := client.Extension("STARTTLS"); ok {
+			if err := client.StartTLS(tlsCfg); err != nil {
+				return fmt.Errorf("smtp starttls failed: %w", err)
+			}
+		} else if !isLoopbackHost(s.host) {
+			return errors.New("smtp server does not support STARTTLS")
+		}
+	}
+
+	if s.user != "" {
+		if err := client.Auth(smtp.PlainAuth("", s.user, s.pass, s.host)); err != nil {
+			return fmt.Errorf("smtp auth failed: %w", err)
+		}
+	}
+	if err := client.Mail(fromParsed.Address); err != nil {
+		return err
+	}
+	if err := client.Rcpt(toParsed.Address); err != nil {
+		return err
+	}
+	wc, err := client.Data()
+	if err != nil {
+		return err
+	}
+	encodedSubject := mime.QEncoding.Encode("utf-8", subject)
 	var raw bytes.Buffer
 	fmt.Fprintf(&raw, "From: %s\r\n", fromHeader)
 	fmt.Fprintf(&raw, "To: %s\r\n", toParsed.Address)
-	fmt.Fprintf(&raw, "Subject: %s\r\n", subject)
+	fmt.Fprintf(&raw, "Subject: %s\r\n", encodedSubject)
 	raw.WriteString("MIME-Version: 1.0\r\n")
 	raw.WriteString("Content-Type: text/plain; charset=UTF-8\r\n\r\n")
 	raw.WriteString(msg.TextBody)
-	return smtp.SendMail(addr, auth, fromParsed.Address, []string{toParsed.Address}, raw.Bytes())
+	if _, err := wc.Write(raw.Bytes()); err != nil {
+		_ = wc.Close()
+		return err
+	}
+	if err := wc.Close(); err != nil {
+		return err
+	}
+	return client.Quit()
 }

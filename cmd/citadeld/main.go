@@ -170,6 +170,10 @@ func runServe(_ []string) error {
 			return fmt.Errorf("count super_admins: %w", err)
 		}
 		if superCount == 0 {
+			if strings.TrimSpace(cfg.InitAdminPassword) == "" {
+				cancelMig()
+				return fmt.Errorf("auto-bootstrap requires CITADEL_ADMIN_PASSWORD (or run `citadeld init-admin` interactively); refusing to log a generated password during serve")
+			}
 			res, err := bootstrap.InitSuperAdmin(migCtx, pgStore, bootstrap.InitSuperAdminOptions{
 				Email:      cfg.InitAdminEmail,
 				Name:       cfg.InitAdminName,
@@ -180,11 +184,7 @@ func runServe(_ []string) error {
 				cancelMig()
 				return fmt.Errorf("auto-bootstrap super_admin: %w", err)
 			}
-			if res.GeneratedPassword != "" {
-				log.Printf("citadeld auto-bootstrapped initial super_admin %s with generated temporary password: %s", res.User.Email, res.GeneratedPassword)
-			} else {
-				log.Printf("citadeld auto-bootstrapped initial super_admin %s using configured CITADEL_ADMIN_PASSWORD", res.User.Email)
-			}
+			log.Printf("citadeld auto-bootstrapped initial super_admin %s using configured CITADEL_ADMIN_PASSWORD", res.User.Email)
 		}
 	}
 	cancelMig()

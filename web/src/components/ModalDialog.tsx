@@ -93,7 +93,7 @@ export function ModalDialog({
           <X className="h-4 w-4" />
         </button>
       </div>
-      <div className="overflow-y-auto px-5 py-4">{children}</div>
+      <div className="overflow-y-auto px-5 py-4">{open ? children : null}</div>
     </dialog>
   );
 }

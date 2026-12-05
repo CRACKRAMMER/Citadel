@@ -94,9 +94,19 @@ export function LoginPage({ onAuthenticated, onNavigate }: LoginPageProps) {
         try {
           const serialized = serializeCredential(cred);
           const res = await api.passkeyLoginFinish(begin.ceremony_id, serialized, rd);
-          await finishLoginNavigation(res.redirect_to);
+          if (res.mfa_required && res.mfa_token) {
+            setPassword("");
+            setShowPassword(false);
+            setMfaRequired(true);
+            setMfaToken(res.mfa_token);
+            setMfaCode("");
+            return;
+          }
+          if (res.authenticated) {
+            await finishLoginNavigation(res.redirect_to);
+          }
         } catch (err) {
-          if (err instanceof ApiError && (err.status === 404 || err.code === "passkey_failed")) {
+          if (err instanceof ApiError && err.code === "passkey_unknown_credential") {
             await signalUnknownCredentialIfSupported(rpId, cred.id);
           }
           if (mountedRef.current) {
@@ -129,6 +139,8 @@ export function LoginPage({ onAuthenticated, onNavigate }: LoginPageProps) {
       const res = await api.login(email.trim(), password, rd);
       if (res.mfa_required && res.mfa_token) {
         conditionalAbortRef.current?.abort();
+        setPassword("");
+        setShowPassword(false);
         setMfaRequired(true);
         setMfaToken(res.mfa_token);
         setMfaCode("");
@@ -170,7 +182,7 @@ export function LoginPage({ onAuthenticated, onNavigate }: LoginPageProps) {
     let credentialId: string | undefined;
 
     try {
-      const begin = await api.passkeyLoginBegin(email.trim() || undefined);
+      const begin = await api.passkeyLoginBegin();
       rpId =
         typeof begin.options.publicKey?.rpId === "string"
           ? begin.options.publicKey.rpId
@@ -184,7 +196,17 @@ export function LoginPage({ onAuthenticated, onNavigate }: LoginPageProps) {
       credentialId = cred.id;
       const serialized = serializeCredential(cred);
       const res = await api.passkeyLoginFinish(begin.ceremony_id, serialized, rd);
-      await finishLoginNavigation(res.redirect_to);
+      if (res.mfa_required && res.mfa_token) {
+        setPassword("");
+        setShowPassword(false);
+        setMfaRequired(true);
+        setMfaToken(res.mfa_token);
+        setMfaCode("");
+        return;
+      }
+      if (res.authenticated) {
+        await finishLoginNavigation(res.redirect_to);
+      }
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") {
         return;
@@ -193,7 +215,7 @@ export function LoginPage({ onAuthenticated, onNavigate }: LoginPageProps) {
         setError(t("login.err.passkeyCancelled"));
         return;
       }
-      if (err instanceof ApiError && (err.status === 404 || err.code === "passkey_failed")) {
+      if (err instanceof ApiError && err.code === "passkey_unknown_credential") {
         await signalUnknownCredentialIfSupported(rpId, credentialId);
       }
       setError(localizeError(err, "login.err.passkeyFailed"));

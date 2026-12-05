@@ -53,8 +53,21 @@ func OpenPostgres(ctx context.Context, databaseURL string) (*PostgresStore, *pgx
 	return &PostgresStore{pool: pool}, pool, nil
 }
 
-// Migrate runs embedded SQL migrations idempotently inside the citadel schema.
+// Migrate runs embedded SQL migrations idempotently inside the citadel schema under an advisory lock.
 func (p *PostgresStore) Migrate(ctx context.Context) error {
+	conn, err := p.pool.Acquire(ctx)
+	if err != nil {
+		return fmt.Errorf("acquire migration connection: %w", err)
+	}
+	defer conn.Release()
+
+	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock(hashtext('citadel_schema_migrate_v1'))`); err != nil {
+		return fmt.Errorf("lock migration: %w", err)
+	}
+	defer func() {
+		_, _ = conn.Exec(context.Background(), `SELECT pg_advisory_unlock(hashtext('citadel_schema_migrate_v1'))`)
+	}()
+
 	entries, err := fs.ReadDir(migrationsFS, "migrations")
 	if err != nil {
 		return fmt.Errorf("read migrations dir: %w", err)
@@ -72,7 +85,7 @@ func (p *PostgresStore) Migrate(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("read migration %s: %w", name, err)
 		}
-		if _, err := p.pool.Exec(ctx, string(raw)); err != nil {
+		if _, err := conn.Exec(ctx, string(raw)); err != nil {
 			return fmt.Errorf("exec migration %s: %w", name, err)
 		}
 	}
@@ -139,6 +152,7 @@ func (p *PostgresStore) UpsertMigratedUser(ctx context.Context, u User, forceUpd
 				name = EXCLUDED.name,
 				password_hash = EXCLUDED.password_hash,
 				global_role = EXCLUDED.global_role,
+				disabled = EXCLUDED.disabled,
 				avatar_url = COALESCE(EXCLUDED.avatar_url, citadel.users.avatar_url),
 				legacy_source = COALESCE(EXCLUDED.legacy_source, citadel.users.legacy_source),
 				email_verified_at = COALESCE(EXCLUDED.email_verified_at, citadel.users.email_verified_at),
@@ -154,11 +168,20 @@ func (p *PostgresStore) UpsertMigratedUser(ctx context.Context, u User, forceUpd
 	if _, err := p.pool.Exec(ctx, query,
 		u.ID, u.Email, u.Name, u.PasswordHash, u.GlobalRole, u.AvatarURL, u.Disabled, u.LegacySource, u.EmailVerifiedAt, u.CreatedAt, u.UpdatedAt,
 	); err != nil {
+		if isUniqueViolation(err) {
+			return User{}, ErrConflict
+		}
 		return User{}, err
 	}
-	stored, err := p.GetUserByEmail(ctx, u.Email)
+	stored, err := p.GetUserByID(ctx, u.ID)
 	if err != nil {
 		return User{}, err
+	}
+	if stored == nil {
+		stored, err = p.GetUserByEmail(ctx, u.Email)
+		if err != nil {
+			return User{}, err
+		}
 	}
 	if stored == nil {
 		return User{}, ErrNotFound
@@ -225,6 +248,36 @@ func (p *PostgresStore) ListUsers(ctx context.Context) ([]User, error) {
 	return out, rows.Err()
 }
 
+func (p *PostgresStore) ListSuperAdmins(ctx context.Context) ([]User, error) {
+	rows, err := p.pool.Query(ctx, `
+		SELECT id, email, name, password_hash, global_role, avatar_url, disabled, legacy_source, email_verified_at, created_at, updated_at
+		FROM citadel.users
+		WHERE global_role = $1
+		ORDER BY created_at ASC
+	`, GlobalRoleSuperAdmin)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []User
+	for rows.Next() {
+		var u User
+		var avatar, legacy *string
+		if err := rows.Scan(&u.ID, &u.Email, &u.Name, &u.PasswordHash, &u.GlobalRole, &avatar, &u.Disabled, &legacy, &u.EmailVerifiedAt, &u.CreatedAt, &u.UpdatedAt); err != nil {
+			return nil, err
+		}
+		if avatar != nil {
+			u.AvatarURL = *avatar
+		}
+		if legacy != nil {
+			u.LegacySource = *legacy
+		}
+		out = append(out, u)
+	}
+	return out, rows.Err()
+}
+
 func (p *PostgresStore) CountSuperAdmins(ctx context.Context) (int, error) {
 	var n int
 	err := p.pool.QueryRow(ctx, `SELECT COUNT(*)::int FROM citadel.users WHERE global_role = $1`, GlobalRoleSuperAdmin).Scan(&n)
@@ -255,6 +308,26 @@ func (p *PostgresStore) UpdateUserPassword(ctx context.Context, id uuid.UUID, pa
 	}
 	if tag.RowsAffected() == 0 {
 		return ErrNotFound
+	}
+	return nil
+}
+
+func (p *PostgresStore) UpdateUserPasswordIfResetEligible(ctx context.Context, id uuid.UUID, passwordHash string) error {
+	tag, err := p.pool.Exec(ctx, `
+		UPDATE citadel.users u
+		SET password_hash = $1, updated_at = now()
+		WHERE u.id = $2
+		  AND u.disabled = false
+		  AND u.global_role = $3
+		  AND NOT EXISTS (
+		      SELECT 1 FROM citadel.totp_secrets t WHERE t.user_id = u.id AND t.enabled = true
+		  )
+	`, passwordHash, id, GlobalRoleUser)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrResetNotEligible
 	}
 	return nil
 }
@@ -302,6 +375,11 @@ func (p *PostgresStore) GetSessionByTokenHash(ctx context.Context, tokenHash str
 
 func (p *PostgresStore) TouchSession(ctx context.Context, id uuid.UUID, seenAt time.Time) error {
 	_, err := p.pool.Exec(ctx, `UPDATE citadel.sessions SET last_seen_at = $1 WHERE id = $2`, seenAt.UTC(), id)
+	return err
+}
+
+func (p *PostgresStore) MarkSessionMFAVerified(ctx context.Context, id uuid.UUID) error {
+	_, err := p.pool.Exec(ctx, `UPDATE citadel.sessions SET mfa_verified = true WHERE id = $1`, id)
 	return err
 }
 
@@ -364,10 +442,10 @@ func (p *PostgresStore) DeleteSessionsByUser(ctx context.Context, userID uuid.UU
 func (p *PostgresStore) GetTOTP(ctx context.Context, userID uuid.UUID) (*TOTPRecord, error) {
 	var rec TOTPRecord
 	err := p.pool.QueryRow(ctx, `
-		SELECT user_id, encrypted_secret, recovery_code_hashes, enabled, verified_at
+		SELECT user_id, encrypted_secret, recovery_code_hashes, enabled, verified_at, last_used_step
 		FROM citadel.totp_secrets
 		WHERE user_id = $1
-	`, userID).Scan(&rec.UserID, &rec.EncryptedSecret, &rec.RecoveryCodeHashes, &rec.Enabled, &rec.VerifiedAt)
+	`, userID).Scan(&rec.UserID, &rec.EncryptedSecret, &rec.RecoveryCodeHashes, &rec.Enabled, &rec.VerifiedAt, &rec.LastUsedStep)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -382,15 +460,101 @@ func (p *PostgresStore) UpsertTOTP(ctx context.Context, rec TOTPRecord) error {
 		rec.RecoveryCodeHashes = []string{}
 	}
 	_, err := p.pool.Exec(ctx, `
-		INSERT INTO citadel.totp_secrets (user_id, encrypted_secret, recovery_code_hashes, enabled, verified_at)
-		VALUES ($1, $2, $3, $4, $5)
+		INSERT INTO citadel.totp_secrets (user_id, encrypted_secret, recovery_code_hashes, enabled, verified_at, last_used_step)
+		VALUES ($1, $2, $3, $4, $5, $6)
 		ON CONFLICT (user_id) DO UPDATE SET
 			encrypted_secret = EXCLUDED.encrypted_secret,
 			recovery_code_hashes = EXCLUDED.recovery_code_hashes,
 			enabled = EXCLUDED.enabled,
-			verified_at = EXCLUDED.verified_at
-	`, rec.UserID, rec.EncryptedSecret, rec.RecoveryCodeHashes, rec.Enabled, rec.VerifiedAt)
+			verified_at = EXCLUDED.verified_at,
+			last_used_step = GREATEST(citadel.totp_secrets.last_used_step, EXCLUDED.last_used_step)
+	`, rec.UserID, rec.EncryptedSecret, rec.RecoveryCodeHashes, rec.Enabled, rec.VerifiedAt, rec.LastUsedStep)
 	return err
+}
+
+func (p *PostgresStore) UpsertPendingTOTP(ctx context.Context, rec TOTPRecord) error {
+	if rec.RecoveryCodeHashes == nil {
+		rec.RecoveryCodeHashes = []string{}
+	}
+	tag, err := p.pool.Exec(ctx, `
+		INSERT INTO citadel.totp_secrets (user_id, encrypted_secret, recovery_code_hashes, enabled, verified_at, last_used_step)
+		VALUES ($1, $2, $3, false, NULL, 0)
+		ON CONFLICT (user_id) DO UPDATE SET
+			encrypted_secret = EXCLUDED.encrypted_secret,
+			recovery_code_hashes = EXCLUDED.recovery_code_hashes,
+			enabled = false,
+			verified_at = NULL,
+			last_used_step = 0
+		WHERE citadel.totp_secrets.enabled = false
+	`, rec.UserID, rec.EncryptedSecret, rec.RecoveryCodeHashes)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrTOTPAlreadyEnabled
+	}
+	return nil
+}
+
+func (p *PostgresStore) AdvanceTOTPStep(ctx context.Context, userID uuid.UUID, step int64) (bool, error) {
+	tag, err := p.pool.Exec(ctx, `
+		UPDATE citadel.totp_secrets
+		SET last_used_step = $2
+		WHERE user_id = $1 AND last_used_step < $2
+	`, userID, step)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() > 0, nil
+}
+
+func (p *PostgresStore) ConsumeRecoveryCode(ctx context.Context, userID uuid.UUID, codeHash string) (bool, error) {
+	tx, err := p.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback(ctx)
+
+	var hashes []string
+	err = tx.QueryRow(ctx, `
+		SELECT recovery_code_hashes
+		FROM citadel.totp_secrets
+		WHERE user_id = $1 AND enabled = true
+		FOR UPDATE
+	`, userID).Scan(&hashes)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+
+	matchedIdx := -1
+	for idx, h := range hashes {
+		if subtle.ConstantTimeCompare([]byte(h), []byte(codeHash)) == 1 {
+			matchedIdx = idx
+			break
+		}
+	}
+	if matchedIdx < 0 {
+		return false, nil
+	}
+
+	updated := make([]string, 0, len(hashes)-1)
+	updated = append(updated, hashes[:matchedIdx]...)
+	updated = append(updated, hashes[matchedIdx+1:]...)
+
+	if _, err := tx.Exec(ctx, `
+		UPDATE citadel.totp_secrets
+		SET recovery_code_hashes = $2
+		WHERE user_id = $1 AND enabled = true
+	`, userID, updated); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (p *PostgresStore) DeleteTOTP(ctx context.Context, userID uuid.UUID) error {
@@ -426,7 +590,49 @@ func (p *PostgresStore) CreatePasskey(ctx context.Context, rec PasskeyRecord) er
 		INSERT INTO citadel.passkey_credentials (id, user_id, label, credential_id, credential_json, sign_count, last_used_at, created_at)
 		VALUES ($1, $2, NULLIF($3, ''), $4, $5, $6, $7, $8)
 	`, rec.ID, rec.UserID, rec.Label, rec.CredentialID, rec.CredentialJSON, rec.SignCount, rec.LastUsedAt, rec.CreatedAt)
+	if isUniqueViolation(err) {
+		return ErrConflict
+	}
 	return err
+}
+
+func (p *PostgresStore) CreatePasskeyWithLimit(ctx context.Context, rec PasskeyRecord, maxPerUser int) error {
+	if rec.ID == uuid.Nil {
+		rec.ID = uuid.New()
+	}
+	if rec.CreatedAt.IsZero() {
+		rec.CreatedAt = time.Now().UTC()
+	}
+	tx, err := p.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+
+	var locked uuid.UUID
+	if err := tx.QueryRow(ctx, `SELECT id FROM citadel.users WHERE id = $1 FOR UPDATE`, rec.UserID).Scan(&locked); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
+	}
+	var count int
+	if err := tx.QueryRow(ctx, `SELECT COUNT(*)::int FROM citadel.passkey_credentials WHERE user_id = $1`, rec.UserID).Scan(&count); err != nil {
+		return err
+	}
+	if maxPerUser > 0 && count >= maxPerUser {
+		return ErrLimitReached
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO citadel.passkey_credentials (id, user_id, label, credential_id, credential_json, sign_count, last_used_at, created_at)
+		VALUES ($1, $2, NULLIF($3, ''), $4, $5, $6, $7, $8)
+	`, rec.ID, rec.UserID, rec.Label, rec.CredentialID, rec.CredentialJSON, rec.SignCount, rec.LastUsedAt, rec.CreatedAt); err != nil {
+		if isUniqueViolation(err) {
+			return ErrConflict
+		}
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 func (p *PostgresStore) ListPasskeys(ctx context.Context, userID uuid.UUID) ([]PasskeyRecord, error) {
@@ -472,6 +678,15 @@ func (p *PostgresStore) UpdatePasskeySignCount(ctx context.Context, credID []byt
 	_, err := p.pool.Exec(ctx, `
 		UPDATE citadel.passkey_credentials SET sign_count = $1, last_used_at = $2 WHERE credential_id = $3
 	`, int64(signCount), usedAt.UTC(), credID)
+	return err
+}
+
+func (p *PostgresStore) UpdatePasskeyAfterLogin(ctx context.Context, credID, credJSON []byte, signCount uint32, usedAt time.Time) error {
+	_, err := p.pool.Exec(ctx, `
+		UPDATE citadel.passkey_credentials
+		SET credential_json = $1, sign_count = $2, last_used_at = $3
+		WHERE credential_id = $4
+	`, credJSON, int64(signCount), usedAt.UTC(), credID)
 	return err
 }
 
@@ -877,6 +1092,19 @@ func (p *PostgresStore) EnsureUserAppGrantIfAbsent(ctx context.Context, grant Us
 	return err
 }
 
+func (p *PostgresStore) RevokeAdminGrantsByUser(ctx context.Context, userID uuid.UUID) error {
+	_, err := p.pool.Exec(ctx, `
+		UPDATE citadel.user_app_grants
+		SET allow_admin = false,
+		    app_role = CASE WHEN app_role = 'admin' THEN 'viewer' ELSE app_role END,
+		    custom_permissions = '[]'::jsonb,
+		    updated_at = now()
+		WHERE user_id = $1
+		  AND (allow_admin = true OR app_role = 'admin' OR custom_permissions @> '["admin:*"]'::jsonb)
+	`, userID)
+	return err
+}
+
 func (p *PostgresStore) CreateOAuthCode(ctx context.Context, code OAuthCode) error {
 	_, err := p.pool.Exec(ctx, `
 		INSERT INTO citadel.oauth_codes (code_hash, client_id, user_id, redirect_uri, scope, code_challenge, code_challenge_method, expires_at, used_at)
@@ -902,6 +1130,11 @@ func (p *PostgresStore) ConsumeOAuthCode(ctx context.Context, codeHash string, n
 	return &c, nil
 }
 
+func (p *PostgresStore) DeleteOAuthCodesByUser(ctx context.Context, userID uuid.UUID) error {
+	_, err := p.pool.Exec(ctx, `DELETE FROM citadel.oauth_codes WHERE user_id = $1`, userID)
+	return err
+}
+
 func (p *PostgresStore) CreateOAuthToken(ctx context.Context, tok OAuthToken) error {
 	if tok.ID == uuid.Nil {
 		tok.ID = uuid.New()
@@ -913,9 +1146,13 @@ func (p *PostgresStore) CreateOAuthToken(ctx context.Context, tok OAuthToken) er
 		tok.Scopes = []string{}
 	}
 	_, err := p.pool.Exec(ctx, `
-		INSERT INTO citadel.oauth_tokens (id, user_id, app_id, access_token_hash, refresh_token_hash, scopes, expires_at, refresh_expires_at, revoked_at, created_at)
-		VALUES ($1, $2, $3, $4, NULLIF($5, ''), $6, $7, $8, $9, $10)
-	`, tok.ID, tok.UserID, tok.AppID, tok.AccessTokenHash, tok.RefreshTokenHash, tok.Scopes, tok.ExpiresAt.UTC(), tok.RefreshExpiresAt, tok.RevokedAt, tok.CreatedAt)
+		INSERT INTO citadel.oauth_tokens (
+			id, user_id, app_id, access_token_hash, refresh_token_hash, scopes,
+			expires_at, refresh_expires_at, family_id, family_expires_at, revoked_at, created_at
+		)
+		VALUES ($1, $2, $3, $4, NULLIF($5, ''), $6, $7, $8, $9, $10, $11, $12)
+	`, tok.ID, tok.UserID, tok.AppID, tok.AccessTokenHash, tok.RefreshTokenHash, tok.Scopes,
+		tok.ExpiresAt.UTC(), tok.RefreshExpiresAt, tok.FamilyID, tok.FamilyExpiresAt, tok.RevokedAt, tok.CreatedAt)
 	return err
 }
 
@@ -931,9 +1168,11 @@ func (p *PostgresStore) getOAuthTokenWhere(ctx context.Context, where, arg strin
 	var t OAuthToken
 	var refreshHash *string
 	err := p.pool.QueryRow(ctx, `
-		SELECT id, user_id, app_id, access_token_hash, refresh_token_hash, scopes, expires_at, refresh_expires_at, revoked_at, created_at
+		SELECT id, user_id, app_id, access_token_hash, refresh_token_hash, scopes,
+		       expires_at, refresh_expires_at, family_id, family_expires_at, revoked_at, created_at
 		FROM citadel.oauth_tokens `+where, arg).
-		Scan(&t.ID, &t.UserID, &t.AppID, &t.AccessTokenHash, &refreshHash, &t.Scopes, &t.ExpiresAt, &t.RefreshExpiresAt, &t.RevokedAt, &t.CreatedAt)
+		Scan(&t.ID, &t.UserID, &t.AppID, &t.AccessTokenHash, &refreshHash, &t.Scopes,
+			&t.ExpiresAt, &t.RefreshExpiresAt, &t.FamilyID, &t.FamilyExpiresAt, &t.RevokedAt, &t.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -953,19 +1192,25 @@ func (p *PostgresStore) ConsumeOAuthRefreshToken(ctx context.Context, refreshHas
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
+	nowUTC := now.UTC()
+
+	tx, err := p.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+
 	var t OAuthToken
 	var storedRefresh *string
-	err := p.pool.QueryRow(ctx, `
-		UPDATE citadel.oauth_tokens
-		SET revoked_at = $3
-		WHERE refresh_token_hash = $1
-		  AND app_id = $2
-		  AND revoked_at IS NULL
-		  AND (refresh_expires_at IS NULL OR refresh_expires_at > $3)
-		RETURNING id, user_id, app_id, access_token_hash, refresh_token_hash, scopes, expires_at, refresh_expires_at, revoked_at, created_at
-	`, refreshHash, appID, now.UTC()).Scan(
+	err = tx.QueryRow(ctx, `
+		SELECT id, user_id, app_id, access_token_hash, refresh_token_hash, scopes,
+		       expires_at, refresh_expires_at, family_id, family_expires_at, revoked_at, created_at
+		FROM citadel.oauth_tokens
+		WHERE refresh_token_hash = $1 AND app_id = $2
+		FOR UPDATE
+	`, refreshHash, appID).Scan(
 		&t.ID, &t.UserID, &t.AppID, &t.AccessTokenHash, &storedRefresh,
-		&t.Scopes, &t.ExpiresAt, &t.RefreshExpiresAt, &t.RevokedAt, &t.CreatedAt,
+		&t.Scopes, &t.ExpiresAt, &t.RefreshExpiresAt, &t.FamilyID, &t.FamilyExpiresAt, &t.RevokedAt, &t.CreatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
@@ -979,6 +1224,47 @@ func (p *PostgresStore) ConsumeOAuthRefreshToken(ctx context.Context, refreshHas
 	if t.Scopes == nil {
 		t.Scopes = []string{}
 	}
+
+	// Reuse detection: a previously revoked/rotated refresh token was presented again.
+	// Revoke the entire token family (or all active tokens for this user+app on legacy rows).
+	if t.RevokedAt != nil {
+		if t.FamilyID != nil {
+			if _, err := tx.Exec(ctx, `
+				UPDATE citadel.oauth_tokens
+				SET revoked_at = COALESCE(revoked_at, $2)
+				WHERE family_id = $1 AND revoked_at IS NULL
+			`, *t.FamilyID, nowUTC); err != nil {
+				return nil, err
+			}
+		} else {
+			if _, err := tx.Exec(ctx, `
+				UPDATE citadel.oauth_tokens
+				SET revoked_at = COALESCE(revoked_at, $3)
+				WHERE user_id = $1 AND app_id = $2 AND revoked_at IS NULL
+			`, t.UserID, t.AppID, nowUTC); err != nil {
+				return nil, err
+			}
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return nil, err
+		}
+		return &t, ErrRefreshTokenReused
+	}
+
+	if (t.RefreshExpiresAt != nil && !t.RefreshExpiresAt.After(nowUTC)) ||
+		(t.FamilyExpiresAt != nil && !t.FamilyExpiresAt.After(nowUTC)) {
+		return nil, nil
+	}
+
+	if _, err := tx.Exec(ctx, `
+		UPDATE citadel.oauth_tokens SET revoked_at = $2 WHERE id = $1
+	`, t.ID, nowUTC); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	t.RevokedAt = &nowUTC
 	return &t, nil
 }
 
@@ -999,6 +1285,8 @@ func (p *PostgresStore) CleanupExpired(ctx context.Context, now time.Time) error
 	now = now.UTC()
 	cutoffDay := now.Add(-24 * time.Hour)
 	cutoffWeek := now.Add(-7 * 24 * time.Hour)
+	cutoffMonth := now.Add(-30 * 24 * time.Hour)
+	cutoffAudit := now.Add(-180 * 24 * time.Hour)
 
 	if _, err := p.pool.Exec(ctx, `DELETE FROM citadel.sessions WHERE expires_at < $1`, now); err != nil {
 		return err
@@ -1015,6 +1303,16 @@ func (p *PostgresStore) CleanupExpired(ctx context.Context, now time.Time) error
 		return err
 	}
 	if _, err := p.pool.Exec(ctx, `DELETE FROM citadel.email_verification_codes WHERE expires_at < $1`, cutoffDay); err != nil {
+		return err
+	}
+	if _, err := p.pool.Exec(ctx, `
+		DELETE FROM citadel.personal_access_tokens
+		WHERE (revoked_at IS NOT NULL AND revoked_at < $1)
+		   OR (expires_at IS NOT NULL AND expires_at < $1)
+	`, cutoffMonth); err != nil {
+		return err
+	}
+	if _, err := p.pool.Exec(ctx, `DELETE FROM citadel.audit_logs WHERE created_at < $1`, cutoffAudit); err != nil {
 		return err
 	}
 	return nil
@@ -1038,6 +1336,49 @@ func (p *PostgresStore) CreatePAT(ctx context.Context, pat PersonalAccessToken) 
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
 	`, pat.ID, pat.UserID, pat.Name, pat.TokenPrefix, pat.TokenHash, pat.AllowedApps, pat.Scopes, pat.ExpiresAt, pat.LastUsedAt, pat.RevokedAt, pat.CreatedAt)
 	return err
+}
+
+func (p *PostgresStore) CreatePATWithLimit(ctx context.Context, pat PersonalAccessToken, maxActive int) error {
+	if pat.ID == uuid.Nil {
+		pat.ID = uuid.New()
+	}
+	if pat.CreatedAt.IsZero() {
+		pat.CreatedAt = time.Now().UTC()
+	}
+	if pat.AllowedApps == nil {
+		pat.AllowedApps = []string{}
+	}
+	if pat.Scopes == nil {
+		pat.Scopes = []string{}
+	}
+	tx, err := p.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('pat:' || $1))`, pat.UserID.String()); err != nil {
+		return err
+	}
+	if maxActive > 0 {
+		var count int
+		if err := tx.QueryRow(ctx, `
+			SELECT COUNT(*)::int FROM citadel.personal_access_tokens
+			WHERE user_id = $1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())
+		`, pat.UserID).Scan(&count); err != nil {
+			return err
+		}
+		if count >= maxActive {
+			return ErrLimitReached
+		}
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO citadel.personal_access_tokens (id, user_id, name, token_prefix, token_hash, allowed_apps, scopes, expires_at, last_used_at, revoked_at, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+	`, pat.ID, pat.UserID, pat.Name, pat.TokenPrefix, pat.TokenHash, pat.AllowedApps, pat.Scopes, pat.ExpiresAt, pat.LastUsedAt, pat.RevokedAt, pat.CreatedAt); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 func (p *PostgresStore) GetPATByHash(ctx context.Context, hash string) (*PersonalAccessToken, error) {
@@ -1099,6 +1440,15 @@ func (p *PostgresStore) RevokePAT(ctx context.Context, id, userID uuid.UUID, rev
 	return nil
 }
 
+func (p *PostgresStore) RevokePATsByUser(ctx context.Context, userID uuid.UUID, revokedAt time.Time) error {
+	_, err := p.pool.Exec(ctx, `
+		UPDATE citadel.personal_access_tokens
+		SET revoked_at = COALESCE(revoked_at, $1)
+		WHERE user_id = $2 AND revoked_at IS NULL
+	`, revokedAt.UTC(), userID)
+	return err
+}
+
 func (p *PostgresStore) CreateAuditLog(ctx context.Context, entry AuditLog) error {
 	if entry.ID == uuid.Nil {
 		entry.ID = uuid.New()
@@ -1115,6 +1465,22 @@ func (p *PostgresStore) CreateAuditLog(ctx context.Context, entry AuditLog) erro
 		VALUES ($1, $2, NULLIF($3, ''), $4, NULLIF($5, ''), $6, NULLIF($7, ''), $8::jsonb, $9)
 	`, entry.ID, entry.ActorID, entry.ActorEmail, entry.Action, entry.TargetAppID, entry.TargetUserID, entry.IPHash, string(meta), entry.CreatedAt)
 	return err
+}
+
+func escapeLikePattern(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return r.Replace(s)
+}
+
+func truncateRunes(s string, max int) string {
+	if max <= 0 {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= max {
+		return s
+	}
+	return string(runes[:max])
 }
 
 func (p *PostgresStore) ListAuditLogs(ctx context.Context, q AuditQuery) ([]AuditLog, int, error) {
@@ -1140,10 +1506,10 @@ func (p *PostgresStore) ListAuditLogs(ctx context.Context, q AuditQuery) ([]Audi
 	if appID := strings.TrimSpace(q.AppID); appID != "" {
 		conds = append(conds, "target_app_id = "+addArg(appID))
 	}
-	if search := strings.TrimSpace(q.Query); search != "" {
-		pat := "%" + search + "%"
+	if search := truncateRunes(strings.TrimSpace(q.Query), 128); search != "" {
+		pat := "%" + escapeLikePattern(search) + "%"
 		ph := addArg(pat)
-		conds = append(conds, fmt.Sprintf("(COALESCE(actor_email,'') ILIKE %s OR action ILIKE %s OR COALESCE(target_app_id,'') ILIKE %s OR metadata::text ILIKE %s)", ph, ph, ph, ph))
+		conds = append(conds, fmt.Sprintf(`(COALESCE(actor_email,'') ILIKE %s ESCAPE '\' OR action ILIKE %s ESCAPE '\' OR COALESCE(target_app_id,'') ILIKE %s ESCAPE '\' OR metadata::text ILIKE %s ESCAPE '\')`, ph, ph, ph, ph))
 	}
 
 	where := ""
@@ -1227,13 +1593,6 @@ func (p *PostgresStore) IssueEmailVerificationCode(ctx context.Context, rec Emai
 		SET consumed_at = $1
 		WHERE email = $2 AND purpose = $3 AND consumed_at IS NULL
 	`, now, rec.Email, rec.Purpose); err != nil {
-		return EmailVerificationCode{}, err
-	}
-
-	if _, err := tx.Exec(ctx, `
-		DELETE FROM citadel.email_verification_codes
-		WHERE expires_at < $1
-	`, now.Add(-24*time.Hour)); err != nil {
 		return EmailVerificationCode{}, err
 	}
 

@@ -38,16 +38,21 @@ func TestForwardAuthCanonicalHMACAndReplay(t *testing.T) {
 		Name:        "CRACKRAMMER\r\nInjected",
 		GlobalRole:  "super_admin",
 		AppRole:     "admin",
+		AllowAdmin:  true,
 		Permissions: "admin:*,games:read,games:write",
 	}
 
 	if sanitized := SanitizeHeaderLine(claims.Name); strings.ContainsAny(sanitized, "\r\n") {
 		t.Fatalf("expected header line sanitization, got %q", sanitized)
 	}
+	claims.Name = SanitizeHeaderLine(claims.Name)
 
 	sig := SignForwardAuth(secret, claims)
-	if !strings.HasPrefix(sig, "v1=") || len(sig) != 67 {
+	if !strings.HasPrefix(sig, "v2=") || len(sig) != 67 {
 		t.Fatalf("unexpected signature format: %s", sig)
+	}
+	if emptySig := SignForwardAuth("", claims); emptySig != "" {
+		t.Fatalf("expected empty signature for empty secret, got %q", emptySig)
 	}
 
 	if err := VerifyForwardAuth(secret, claims, sig, now.Add(30*time.Second), 60*time.Second); err != nil {
@@ -59,11 +64,27 @@ func TestForwardAuthCanonicalHMACAndReplay(t *testing.T) {
 		t.Fatal("expected replay error when timestamp exceeds 60s skew")
 	}
 
-	// Tampering any field in canonical string must fail
+	// Tampering any field in canonical string (including Name and AllowAdmin) must fail
 	tampered := claims
 	tampered.AppRole = "viewer"
 	if err := VerifyForwardAuth(secret, tampered, sig, now, 60*time.Second); err == nil {
-		t.Fatal("expected signature verification failure on tampered claim")
+		t.Fatal("expected signature verification failure on tampered app_role")
+	}
+	tamperedName := claims
+	tamperedName.Name = "Imposter"
+	if err := VerifyForwardAuth(secret, tamperedName, sig, now, 60*time.Second); err == nil {
+		t.Fatal("expected signature verification failure on tampered name")
+	}
+	tamperedAdmin := claims
+	tamperedAdmin.AllowAdmin = false
+	if err := VerifyForwardAuth(secret, tamperedAdmin, sig, now, 60*time.Second); err == nil {
+		t.Fatal("expected signature verification failure on tampered allow_admin")
+	}
+	// Embedded newline injection must be rejected
+	injected := claims
+	injected.Name = "A\nB"
+	if err := VerifyForwardAuth(secret, injected, SignForwardAuth(secret, injected), now, 60*time.Second); err == nil {
+		t.Fatal("expected newline injection in claim to fail verification")
 	}
 }
 

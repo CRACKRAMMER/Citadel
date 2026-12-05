@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"crypto/subtle"
+	"errors"
 	"html"
 	"net/http"
 	"net/url"
@@ -14,15 +16,11 @@ import (
 	"github.com/google/uuid"
 )
 
+const oauthTokenFamilyMaxAge = 90 * 24 * time.Hour
+
 func (s *Server) handleOAuthAuthorize(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
-	responseType := strings.TrimSpace(q.Get("response_type"))
-	clientID := strings.TrimSpace(q.Get("client_id"))
-	redirectURI := strings.TrimSpace(q.Get("redirect_uri"))
-	scope := strings.TrimSpace(q.Get("scope"))
-	state := strings.TrimSpace(q.Get("state"))
-	codeChallenge := strings.TrimSpace(q.Get("code_challenge"))
-	codeChallengeMethod := strings.TrimSpace(q.Get("code_challenge_method"))
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Pragma", "no-cache")
 
 	lang := resolveRequestLang(r)
 	isEN := lang == "en"
@@ -33,10 +31,34 @@ func (s *Server) handleOAuthAuthorize(w http.ResponseWriter, r *http.Request) {
 		return zh
 	}
 
+	if !s.auth.AllowRate("oauth_authz_ip", s.auth.ClientIPHash(r), 120, 5*time.Minute) {
+		s.renderOAuthErrorHTML(w, lang, http.StatusTooManyRequests,
+			tr("请求过于频繁", "Too Many Requests"),
+			tr("授权请求过于频繁，请稍后再试。", "Too many authorization requests. Please try again later."),
+			"/")
+		return
+	}
+
+	q := r.URL.Query()
+	responseType := strings.TrimSpace(q.Get("response_type"))
+	clientID := strings.TrimSpace(q.Get("client_id"))
+	redirectURI := strings.TrimSpace(q.Get("redirect_uri"))
+	scope := strings.TrimSpace(q.Get("scope"))
+	state := strings.TrimSpace(q.Get("state"))
+	codeChallenge := strings.TrimSpace(q.Get("code_challenge"))
+	codeChallengeMethod := strings.TrimSpace(q.Get("code_challenge_method"))
+
 	if responseType != "code" || clientID == "" || redirectURI == "" {
 		s.renderOAuthErrorHTML(w, lang, http.StatusBadRequest,
 			tr("无效的授权请求", "Invalid Authorization Request"),
 			tr("缺少必要参数 response_type=code、client_id 或 redirect_uri。", "Missing required parameters: response_type=code, client_id, or redirect_uri."),
+			"/")
+		return
+	}
+	if len(state) > 512 || hasControlChar(state) {
+		s.renderOAuthErrorHTML(w, lang, http.StatusBadRequest,
+			tr("无效的状态参数", "Invalid State Parameter"),
+			tr("state 参数长度超限或包含非法字符。", "The state parameter exceeds length limits or contains invalid characters."),
 			"/")
 		return
 	}
@@ -55,7 +77,7 @@ func (s *Server) handleOAuthAuthorize(w http.ResponseWriter, r *http.Request) {
 			"/")
 		return
 	}
-	if codeChallenge == "" || codeChallengeMethod != "S256" {
+	if codeChallenge == "" || codeChallengeMethod != "S256" || len(codeChallenge) > 128 {
 		s.renderOAuthErrorHTML(w, lang, http.StatusBadRequest,
 			tr("必须使用 PKCE S256", "PKCE S256 Required"),
 			tr("仅支持 code_challenge_method=S256 的授权流程。", "Only authorization requests with code_challenge_method=S256 are supported."),
@@ -122,11 +144,11 @@ func (s *Server) handleOAuthAuthorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	scope, ok := sanitizeOAuthScope(scope)
+	scope, ok := sanitizeOAuthScope(scope, app)
 	if !ok {
 		s.renderOAuthErrorHTML(w, lang, http.StatusBadRequest,
 			tr("无效的授权范围", "Invalid Scope"),
-			tr("请求参数 scope 格式无效或超出长度限制。", "The requested scope parameter is malformed or exceeds length limits."),
+			tr("请求参数 scope 不在允许范围内或格式无效。", "The requested scope parameter is unsupported or malformed."),
 			backURL)
 		return
 	}
@@ -187,22 +209,32 @@ type oauthTokenRequest struct {
 }
 
 func (s *Server) handleInternalOAuthToken(w http.ResponseWriter, r *http.Request) {
-	if authHdr := strings.TrimSpace(r.Header.Get("Authorization")); authHdr != "" {
-		if !crypto.ConstantTimeEqual(extractBearerToken(authHdr), s.cfg.InternalSecret) {
-			writeError(w, http.StatusUnauthorized, "unauthorized", "invalid internal secret")
-			return
-		}
-	} else if !isLoopbackOrPrivatePeer(r) {
-		writeError(w, http.StatusForbidden, "forbidden", "internal endpoint access restricted")
-		return
-	}
+	// Protected unconditionally by s.withInternalAuth middleware in server.go.
 	s.handleOAuthToken(w, r)
+}
+
+func hasSensitiveOAuthQueryParams(r *http.Request) bool {
+	if r == nil || r.URL == nil || r.URL.RawQuery == "" {
+		return false
+	}
+	q := r.URL.Query()
+	for _, k := range []string{"code", "code_verifier", "refresh_token", "token"} {
+		if q.Has(k) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) handleOAuthToken(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Pragma", "no-cache")
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "POST required")
+		return
+	}
+	if hasSensitiveOAuthQueryParams(r) {
+		writeError(w, http.StatusBadRequest, "invalid_request", "sensitive OAuth parameters must be sent in the request body")
 		return
 	}
 	if !s.auth.AllowRate("oauth_token_ip", s.auth.ClientIPHash(r), 60, 5*time.Minute) {
@@ -217,12 +249,12 @@ func (s *Server) handleOAuthToken(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "invalid_request", "invalid form body")
 			return
 		}
-		req.GrantType = strings.TrimSpace(r.FormValue("grant_type"))
-		req.ClientID = strings.TrimSpace(r.FormValue("client_id"))
-		req.Code = strings.TrimSpace(r.FormValue("code"))
-		req.RedirectURI = strings.TrimSpace(r.FormValue("redirect_uri"))
-		req.CodeVerifier = strings.TrimSpace(r.FormValue("code_verifier"))
-		req.RefreshToken = strings.TrimSpace(r.FormValue("refresh_token"))
+		req.GrantType = strings.TrimSpace(r.PostFormValue("grant_type"))
+		req.ClientID = strings.TrimSpace(r.PostFormValue("client_id"))
+		req.Code = strings.TrimSpace(r.PostFormValue("code"))
+		req.RedirectURI = strings.TrimSpace(r.PostFormValue("redirect_uri"))
+		req.CodeVerifier = strings.TrimSpace(r.PostFormValue("code_verifier"))
+		req.RefreshToken = strings.TrimSpace(r.PostFormValue("refresh_token"))
 	} else {
 		if err := decodeJSONPermissive(r, &req); err != nil {
 			writeError(w, http.StatusBadRequest, "invalid_request", "invalid JSON payload")
@@ -273,7 +305,7 @@ func (s *Server) exchangeAuthorizationCode(w http.ResponseWriter, r *http.Reques
 	}
 	grant, err := s.store.GetUserAppGrant(r.Context(), user.ID, app.AppID)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "failed to query app grant")
+		writeInternalError(w, "internal_error", "failed to query app grant", err)
 		return
 	}
 	access := auth.EvaluateAppAccess(user, app, grant)
@@ -286,7 +318,9 @@ func (s *Server) exchangeAuthorizationCode(w http.ResponseWriter, r *http.Reques
 	if len(scopes) == 0 {
 		scopes = []string{"profile", "email"}
 	}
-	s.mintAndReturnOAuthTokens(w, r, user, app, access, scopes)
+	familyID := uuid.New()
+	familyExp := now.Add(oauthTokenFamilyMaxAge)
+	s.mintAndReturnOAuthTokens(w, r, user, app, access, scopes, &familyID, &familyExp)
 }
 
 func (s *Server) exchangeRefreshToken(w http.ResponseWriter, r *http.Request, req oauthTokenRequest) {
@@ -301,8 +335,20 @@ func (s *Server) exchangeRefreshToken(w http.ResponseWriter, r *http.Request, re
 	}
 	now := time.Now().UTC()
 	existing, err := s.store.ConsumeOAuthRefreshToken(r.Context(), crypto.HashToken(req.RefreshToken), app.AppID, now)
+	if errors.Is(err, store.ErrRefreshTokenReused) {
+		if existing != nil {
+			u, _ := s.store.GetUserByID(r.Context(), existing.UserID)
+			meta := map[string]any{"token_id": existing.ID.String()}
+			if existing.FamilyID != nil {
+				meta["family_id"] = existing.FamilyID.String()
+			}
+			s.recordAudit(r.Context(), r, u, "oauth.refresh_reuse_detected", app.AppID, &existing.UserID, meta)
+		}
+		writeError(w, http.StatusBadRequest, "invalid_grant", "refresh_token reuse detected; session family revoked")
+		return
+	}
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "failed to rotate refresh token")
+		writeInternalError(w, "internal_error", "failed to rotate refresh token", err)
 		return
 	}
 	if existing == nil {
@@ -316,7 +362,7 @@ func (s *Server) exchangeRefreshToken(w http.ResponseWriter, r *http.Request, re
 	}
 	grant, err := s.store.GetUserAppGrant(r.Context(), user.ID, app.AppID)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "failed to query app grant")
+		writeInternalError(w, "internal_error", "failed to query app grant", err)
 		return
 	}
 	access := auth.EvaluateAppAccess(user, app, grant)
@@ -324,10 +370,24 @@ func (s *Server) exchangeRefreshToken(w http.ResponseWriter, r *http.Request, re
 		writeError(w, http.StatusForbidden, "access_denied", "foreground login disabled or ungranted for this user")
 		return
 	}
-	s.mintAndReturnOAuthTokens(w, r, user, app, access, existing.Scopes)
+	familyID := existing.FamilyID
+	if familyID == nil {
+		id := uuid.New()
+		familyID = &id
+	}
+	familyExp := existing.FamilyExpiresAt
+	if familyExp == nil {
+		exp := existing.CreatedAt.Add(oauthTokenFamilyMaxAge)
+		familyExp = &exp
+	}
+	if !familyExp.After(now) {
+		writeError(w, http.StatusBadRequest, "invalid_grant", "refresh_token family expired; please sign in again")
+		return
+	}
+	s.mintAndReturnOAuthTokens(w, r, user, app, access, existing.Scopes, familyID, familyExp)
 }
 
-func (s *Server) issueOAuthTokenPair(ctx context.Context, r *http.Request, user *store.User, app *store.App, access auth.AppAccess, scopes []string) (map[string]any, error) {
+func (s *Server) issueOAuthTokenPair(ctx context.Context, r *http.Request, user *store.User, app *store.App, access auth.AppAccess, scopes []string, familyID *uuid.UUID, familyExpiresAt *time.Time) (map[string]any, error) {
 	accessPlain, accessHash, _, err := crypto.GenerateRandomToken("cit_at_", 32)
 	if err != nil {
 		return nil, err
@@ -338,8 +398,19 @@ func (s *Server) issueOAuthTokenPair(ctx context.Context, r *http.Request, user 
 	}
 
 	now := time.Now().UTC()
+	if familyID == nil {
+		id := uuid.New()
+		familyID = &id
+	}
+	if familyExpiresAt == nil {
+		exp := now.Add(oauthTokenFamilyMaxAge)
+		familyExpiresAt = &exp
+	}
 	accessExp := now.Add(1 * time.Hour)
 	refreshExp := now.Add(30 * 24 * time.Hour)
+	if refreshExp.After(*familyExpiresAt) {
+		refreshExp = *familyExpiresAt
+	}
 
 	if err := s.store.CreateOAuthToken(ctx, store.OAuthToken{
 		ID:               uuid.New(),
@@ -350,6 +421,8 @@ func (s *Server) issueOAuthTokenPair(ctx context.Context, r *http.Request, user 
 		Scopes:           scopes,
 		ExpiresAt:        accessExp,
 		RefreshExpiresAt: &refreshExp,
+		FamilyID:         familyID,
+		FamilyExpiresAt:  familyExpiresAt,
 		CreatedAt:        now,
 	}); err != nil {
 		return nil, err
@@ -381,10 +454,10 @@ func (s *Server) issueOAuthTokenPair(ctx context.Context, r *http.Request, user 
 	}, nil
 }
 
-func (s *Server) mintAndReturnOAuthTokens(w http.ResponseWriter, r *http.Request, user *store.User, app *store.App, access auth.AppAccess, scopes []string) {
-	payload, err := s.issueOAuthTokenPair(r.Context(), r, user, app, access, scopes)
+func (s *Server) mintAndReturnOAuthTokens(w http.ResponseWriter, r *http.Request, user *store.User, app *store.App, access auth.AppAccess, scopes []string, familyID *uuid.UUID, familyExpiresAt *time.Time) {
+	payload, err := s.issueOAuthTokenPair(r.Context(), r, user, app, access, scopes, familyID, familyExpiresAt)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "token_failed", "failed to issue oauth token")
+		writeInternalError(w, "token_failed", "failed to issue oauth token", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, payload)
@@ -399,8 +472,13 @@ type oauthRevokeRequest struct {
 // handleOAuthRevoke implements RFC 7009 token revocation for public PKCE OAuth clients.
 func (s *Server) handleOAuthRevoke(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Pragma", "no-cache")
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "POST required")
+		return
+	}
+	if hasSensitiveOAuthQueryParams(r) {
+		writeError(w, http.StatusBadRequest, "invalid_request", "token must be sent in the request body")
 		return
 	}
 	if !s.auth.AllowRate("oauth_revoke_ip", s.auth.ClientIPHash(r), 60, 5*time.Minute) {
@@ -415,9 +493,9 @@ func (s *Server) handleOAuthRevoke(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "invalid_request", "invalid form body")
 			return
 		}
-		req.Token = strings.TrimSpace(r.FormValue("token"))
-		req.TokenTypeHint = strings.TrimSpace(r.FormValue("token_type_hint"))
-		req.ClientID = strings.TrimSpace(r.FormValue("client_id"))
+		req.Token = strings.TrimSpace(r.PostFormValue("token"))
+		req.TokenTypeHint = strings.TrimSpace(r.PostFormValue("token_type_hint"))
+		req.ClientID = strings.TrimSpace(r.PostFormValue("client_id"))
 	} else {
 		if err := decodeJSONPermissive(r, &req); err != nil {
 			writeError(w, http.StatusBadRequest, "invalid_request", "invalid JSON payload")
@@ -444,7 +522,11 @@ func (s *Server) handleOAuthRevoke(w http.ResponseWriter, r *http.Request) {
 	}
 
 	hash := crypto.HashToken(req.Token)
-	hint := strings.ToLower(req.TokenTypeHint)
+	hint := ""
+	switch strings.ToLower(req.TokenTypeHint) {
+	case "access_token", "refresh_token":
+		hint = strings.ToLower(req.TokenTypeHint)
+	}
 	tryRefreshFirst := hint == "refresh_token" || (hint == "" && strings.HasPrefix(req.Token, "cit_rt_"))
 
 	var tok *store.OAuthToken
@@ -464,7 +546,7 @@ func (s *Server) handleOAuthRevoke(w http.ResponseWriter, r *http.Request) {
 		if clientApp == nil || tok.AppID == clientApp.AppID {
 			now := time.Now().UTC()
 			if err := s.store.RevokeOAuthToken(r.Context(), tok.ID, now); err != nil {
-				writeError(w, http.StatusInternalServerError, "server_error", "failed to revoke token")
+				writeInternalError(w, "server_error", "failed to revoke token", err)
 				return
 			}
 			user, _ := s.store.GetUserByID(r.Context(), tok.UserID)
@@ -483,6 +565,10 @@ func (s *Server) handleOAuthUserinfo(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	if r.Method != http.MethodGet {
 		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "GET required")
+		return
+	}
+	if !s.auth.AllowRate("oauth_userinfo_ip", s.auth.ClientIPHash(r), 120, 5*time.Minute) {
+		writeError(w, http.StatusTooManyRequests, "rate_limited", "too many userinfo requests")
 		return
 	}
 	bearer := extractBearerToken(r.Header.Get("Authorization"))
@@ -508,7 +594,7 @@ func (s *Server) handleOAuthUserinfo(w http.ResponseWriter, r *http.Request) {
 	}
 	grant, err := s.store.GetUserAppGrant(r.Context(), user.ID, app.AppID)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "failed to query app grant")
+		writeInternalError(w, "internal_error", "failed to query app grant", err)
 		return
 	}
 	access := auth.EvaluateAppAccess(user, app, grant)
@@ -535,41 +621,154 @@ func (s *Server) handleOAuthUserinfo(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleOAuthLogout(w http.ResponseWriter, r *http.Request) {
-	if p, err := s.auth.AuthenticateSession(r.Context(), r); err == nil && p != nil && p.Session != nil {
-		_ = s.store.DeleteSession(r.Context(), p.Session.ID)
-		s.recordAudit(r.Context(), r, p.User, "auth.logout", "", &p.User.ID, map[string]any{"via": "oauth_logout"})
-	}
-	s.auth.ClearSessionCookie(w, r)
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Pragma", "no-cache")
 
 	rawRD := strings.TrimSpace(r.URL.Query().Get("rd"))
+	if r.Method == http.MethodPost {
+		_ = r.ParseForm()
+		if formRD := strings.TrimSpace(r.PostFormValue("rd")); formRD != "" {
+			rawRD = formRD
+		}
+	}
 	target := "/login"
 	if rawRD != "" {
 		target = s.auth.SanitizeReturnURL(r.Context(), rawRD, true)
 	}
+
+	p, err := s.auth.AuthenticateSession(r.Context(), r)
+	if err != nil || p == nil || p.Session == nil {
+		s.auth.ClearSessionCookie(w, r)
+		http.Redirect(w, r, target, http.StatusFound)
+		return
+	}
+
+	// GET renders a same-origin CSRF-protected confirmation form so third-party pages cannot force logout via GET CSRF.
+	if r.Method == http.MethodGet {
+		s.renderOAuthLogoutConfirmHTML(w, resolveRequestLang(r), p.User.Email, p.Session.CSRFSecret, target)
+		return
+	}
+
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" && !s.auth.IsAllowedSelfOrigin(origin, r) {
+		writeError(w, http.StatusForbidden, "origin_forbidden", "cross-origin logout rejected")
+		return
+	}
+	gotCSRF := strings.TrimSpace(r.Header.Get("X-CSRF-Token"))
+	if gotCSRF == "" {
+		gotCSRF = strings.TrimSpace(r.PostFormValue("csrf_token"))
+	}
+	if gotCSRF == "" || subtle.ConstantTimeCompare([]byte(gotCSRF), []byte(p.Session.CSRFSecret)) != 1 {
+		writeError(w, http.StatusForbidden, "csrf_failed", "invalid or missing CSRF token")
+		return
+	}
+
+	_ = s.store.DeleteSession(r.Context(), p.Session.ID)
+	s.recordAudit(r.Context(), r, p.User, "auth.logout", "", &p.User.ID, map[string]any{"via": "oauth_logout"})
+	s.auth.ClearSessionCookie(w, r)
 	http.Redirect(w, r, target, http.StatusFound)
 }
 
-func sanitizeOAuthScope(raw string) (string, bool) {
+func (s *Server) renderOAuthLogoutConfirmHTML(w http.ResponseWriter, lang, email, csrfToken, target string) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	safeBrand := html.EscapeString(s.brandName())
+	safeEmail := html.EscapeString(email)
+	safeCSRF := html.EscapeString(csrfToken)
+	safeTarget := html.EscapeString(sanitizeSafeBackHref(target))
+	htmlLang := "zh-CN"
+	title := "确认退出登录"
+	detail := "即将退出当前统一账号会话：" + safeEmail + "。"
+	confirmLabel := "确认退出"
+	cancelLabel := "取消"
+	if lang == "en" {
+		htmlLang = "en"
+		title = "Confirm Sign Out"
+		detail = "You are about to sign out of " + safeEmail + "."
+		confirmLabel = "Sign Out"
+		cancelLabel = "Cancel"
+	}
+	body := `<!doctype html>
+<html lang="` + htmlLang + `">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<title>` + title + ` - ` + safeBrand + `</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font-family: system-ui, -apple-system, sans-serif; margin: 0; min-height: 100vh; display: grid; place-items: center; background: #0b0f17; color: #f1f5f9; padding: 24px; }
+  @media (prefers-color-scheme: light) { body { background: #f8fafc; color: #0f172a; } .card { background: #ffffff !important; border-color: #cbd5e1 !important; } p { color: #475569 !important; } }
+  .card { max-width: 440px; width: 100%; padding: 28px; border-radius: 14px; background: #111827; border: 1px solid #1f2937; box-shadow: 0 12px 32px rgba(0,0,0,0.2); }
+  h1 { margin: 0 0 10px; font-size: 1.25rem; }
+  p { margin: 0 0 22px; line-height: 1.6; color: #94a3b8; font-size: 0.95rem; word-break: break-all; }
+  .actions { display: flex; gap: 12px; flex-wrap: wrap; }
+  button.btn, a.btn { display: inline-block; padding: 10px 18px; border-radius: 8px; text-decoration: none; font-weight: 600; font-size: 0.9rem; cursor: pointer; border: none; }
+  button.btn { background: #dc2626; color: #fff; }
+  a.btn.sec { background: transparent; border: 1px solid #475569; color: inherit; }
+</style>
+</head>
+<body>
+  <main class="card">
+    <h1>` + title + `</h1>
+    <p>` + detail + `</p>
+    <form method="POST" action="/oauth/logout" class="actions">
+      <input type="hidden" name="csrf_token" value="` + safeCSRF + `">
+      <input type="hidden" name="rd" value="` + safeTarget + `">
+      <button type="submit" class="btn">` + confirmLabel + `</button>
+      <a class="btn sec" href="/">` + cancelLabel + `</a>
+    </form>
+  </main>
+</body>
+</html>`
+	_, _ = w.Write([]byte(body))
+}
+
+func hasControlChar(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func sanitizeOAuthScope(raw string, app *store.App) (string, bool) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return "profile email", true
 	}
-	if len(trimmed) > 256 {
+	if len(trimmed) > 256 || hasControlChar(trimmed) {
 		return "", false
-	}
-	for _, r := range trimmed {
-		if r < 0x20 || r == 0x7f {
-			return "", false
-		}
 	}
 	fields := strings.Fields(trimmed)
 	if len(fields) == 0 || len(fields) > 16 {
 		return "", false
 	}
+	allowed := map[string]struct{}{
+		"openid":         {},
+		"profile":        {},
+		"email":          {},
+		"offline_access": {},
+	}
+	if app != nil {
+		for _, role := range app.DefinedRoles {
+			for _, perm := range role.Permissions {
+				p := strings.TrimSpace(perm)
+				if p == "" || p == "admin:*" || strings.HasPrefix(p, "admin:") {
+					continue
+				}
+				allowed[p] = struct{}{}
+			}
+		}
+	}
+
 	seen := make(map[string]struct{}, len(fields))
 	out := make([]string, 0, len(fields))
 	for _, f := range fields {
 		if len(f) > 64 {
+			return "", false
+		}
+		if _, ok := allowed[f]; !ok {
 			return "", false
 		}
 		if _, dup := seen[f]; dup {

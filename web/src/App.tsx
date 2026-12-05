@@ -1,5 +1,10 @@
 import { useCallback, useEffect, useState } from "react";
-import { api, type AuthMeResponse } from "./lib/api";
+import {
+  LOGOUT_BROADCAST_KEY,
+  api,
+  clearCsrfToken,
+  type AuthMeResponse
+} from "./lib/api";
 import { BackgroundProvider } from "./lib/background";
 import { BrandProvider, useBranding } from "./lib/branding";
 import { I18nProvider, useI18n } from "./lib/i18n";
@@ -68,9 +73,39 @@ function AppShell() {
     const onPopState = () => {
       setPath(window.location.pathname || "/");
     };
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === LOGOUT_BROADCAST_KEY) {
+        clearCsrfToken();
+        setMe({ authenticated: false });
+        navigate("/login", true);
+      }
+    };
     window.addEventListener("popstate", onPopState);
-    return () => window.removeEventListener("popstate", onPopState);
-  }, [refreshMe]);
+    window.addEventListener("storage", onStorage);
+    return () => {
+      window.removeEventListener("popstate", onPopState);
+      window.removeEventListener("storage", onStorage);
+    };
+  }, [navigate, refreshMe]);
+
+  useEffect(() => {
+    if (
+      !loading &&
+      !me?.authenticated &&
+      path !== "/login" &&
+      path !== "/register" &&
+      path !== "/forgot-password" &&
+      path !== "/forbidden"
+    ) {
+      const full = window.location.pathname + window.location.search;
+      const loginUrl =
+        window.location.pathname !== "/" && full
+          ? `/login?rd=${encodeURIComponent(full)}`
+          : "/login";
+      window.history.replaceState(null, "", loginUrl);
+      setPath("/login");
+    }
+  }, [loading, me?.authenticated, path]);
 
   useEffect(() => {
     const vars = { brand: branding.name };
@@ -103,11 +138,21 @@ function AppShell() {
   const handleLogout = async () => {
     try {
       await api.logout();
-    } finally {
       setMe({ authenticated: false });
       navigate("/login", true);
+    } catch {
+      // Keep authenticated state visible if server-side revocation failed (e.g. network offline).
+      await refreshMe();
     }
   };
+
+  const handleAuthenticated = useCallback(
+    async (redirectTo?: string) => {
+      navigate(redirectTo || "/", true);
+      await refreshMe();
+    },
+    [navigate, refreshMe]
+  );
 
   if (loading) {
     return (
@@ -120,15 +165,7 @@ function AppShell() {
   // Dedicated 403 route (also served with HTTP 403 by backend /forbidden)
   if (path === "/forbidden") {
     if (!me?.authenticated) {
-      return (
-        <LoginPage
-          onAuthenticated={async (redirectTo) => {
-            await refreshMe();
-            navigate(redirectTo || "/", true);
-          }}
-          onNavigate={(p) => navigate(p)}
-        />
-      );
+      return <LoginPage onAuthenticated={handleAuthenticated} onNavigate={(p) => navigate(p)} />;
     }
     return (
       <Layout
@@ -145,33 +182,12 @@ function AppShell() {
   // Unauthenticated gate -> Login / Register / Password Reset views
   if (!me?.authenticated) {
     if (path === "/register") {
-      return (
-        <RegisterPage
-          onAuthenticated={async (redirectTo) => {
-            await refreshMe();
-            navigate(redirectTo || "/", true);
-          }}
-          onNavigate={(p) => navigate(p)}
-        />
-      );
+      return <RegisterPage onAuthenticated={handleAuthenticated} onNavigate={(p) => navigate(p)} />;
     }
     if (path === "/forgot-password") {
       return <ForgotPasswordPage onNavigate={(p) => navigate(p)} />;
     }
-    if (path !== "/login") {
-      const targetRd = encodeURIComponent(window.location.pathname + window.location.search);
-      const loginUrl = targetRd && window.location.pathname !== "/" ? `/login?rd=${targetRd}` : "/login";
-      window.history.replaceState(null, "", loginUrl);
-    }
-    return (
-      <LoginPage
-        onAuthenticated={async (redirectTo) => {
-          await refreshMe();
-          navigate(redirectTo || "/", true);
-        }}
-        onNavigate={(p) => navigate(p)}
-      />
-    );
+    return <LoginPage onAuthenticated={handleAuthenticated} onNavigate={(p) => navigate(p)} />;
   }
 
   // Already logged in visiting /login or /register -> handled by redirect effect above

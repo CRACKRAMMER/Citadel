@@ -6,7 +6,7 @@ Self-hosted unified Identity Provider (IdP), Application IAM Permission Matrix, 
 
 | Component | Default Bind | Purpose |
 | :--- | :--- | :--- |
-| `citadeld` | `127.0.0.1:8082` + Docker bridge `:8082` | Single static Go binary hosting Admin SPA, OAuth2 + PKCE endpoints, public branding/catalog APIs, and `/internal/v1/*` APIs |
+| `citadeld` | `127.0.0.1:8082` (opt-in Docker bridge `:8082`) | Single static Go binary hosting Admin SPA, OAuth2 + PKCE endpoints, public branding/catalog APIs, and `/internal/v1/*` APIs |
 | Nginx Gateway | `127.0.0.1:8090` | Unified public gateway terminating `auth.example.com` and mounting `/etc/nginx/citadel-apps.d/*.conf` with `auth_request` |
 | PostgreSQL (`citadel` schema) | `127.0.0.1:5432` | Dedicated schema `citadel` owned by a least-privilege role (`search_path = citadel`) |
 
@@ -15,9 +15,9 @@ Self-hosted unified Identity Provider (IdP), Application IAM Permission Matrix, 
 - **Password + TOTP + Recovery Codes + WebAuthn Passkeys**:
   - Argon2id PHC password hashing with bounded input length and rate-limited login/MFA/Passkey flows.
   - AES-256-GCM encrypted TOTP secrets, hashed single-use recovery codes, per-challenge MFA attempt limits, and configurable WebAuthn Passkeys (`CITADEL_WEBAUTHN_RPID`).
-- **Nginx ForwardAuth (`/internal/v1/auth/verify`)**:
-  - Enforces per-app `allow_login` / `allow_admin` grants and `super_admin` access.
-  - Issues HMAC-SHA256 signed `X-Citadel-*` headers with 60-second anti-replay timestamps.
+- **Nginx ForwardAuth v2 (`/internal/v1/auth/verify`)**:
+  - Authenticated unconditionally via `X-Citadel-Internal-Secret` and enforces per-app `allow_login` / `allow_admin` grants and `super_admin` access (blocking foreground OAuth `cit_at_*` tokens from admin routes).
+  - Issues HMAC-SHA256 `v2=` signed `X-Citadel-*` headers (binding `Timestamp`, `AppID`, `UserID`, `Email`, `Name`, `GlobalRole`, `AppRole`, `AllowAdmin`, and `Permissions`) with 60-second anti-replay timestamps.
 - **OAuth2 Authorization Code + PKCE (`S256`), Revocation & Introspection**:
   - Enforces 3-state per-app `login_policy` (`open`, `grant_required`, `disabled`) and 2-state `registration_policy` (`open`, `disabled`).
   - Supports public PKCE clients (`/oauth/token`), RFC 7009 revocation (`/oauth/revoke`), confidential backend exchange (`/internal/v1/oauth/token`), userinfo (`/api/v1/oauth/userinfo`), Personal Access Tokens (`cit_pat_*`) introspection (`/internal/v1/auth/introspect`), and Tauri desktop WebView CORS.
@@ -34,7 +34,8 @@ Self-hosted deployments can rebrand the entire authentication experience at runt
 | :--- | :--- | :--- |
 | `CITADEL_PUBLIC_URL` | `http://localhost:8082` | Canonical public URL of your Citadel instance (e.g., `https://auth.example.com`) |
 | `CITADEL_WEBAUTHN_RPID` | hostname of `CITADEL_PUBLIC_URL` | WebAuthn Relying Party ID (set to root domain e.g. `example.com` for cross-subdomain Passkeys) |
-| `CITADEL_TRUSTED_IP_HEADER` | _(empty)_ | Optional client-IP header trusted only behind local/private proxies (e.g., `CF-Connecting-IP` behind Cloudflare) |
+| `CITADEL_TRUSTED_PROXIES` | `127.0.0.1/32,::1/128` | Comma-separated proxy CIDRs allowed to supply forwarded client-IP headers |
+| `CITADEL_TRUSTED_IP_HEADER` | _(empty)_ | Optional client-IP header trusted only when peer matches `CITADEL_TRUSTED_PROXIES` (e.g., `CF-Connecting-IP` behind Cloudflare) |
 | `CITADEL_BRAND_NAME` | `Citadel` | Brand name rendered across auth screens, `<title>`, OAuth errors, TOTP `Issuer`, and WebAuthn `RPDisplayName` |
 | `CITADEL_BRAND_MARK` | _(empty)_ | Optional short symbol/monogram badge; leave empty to use the built-in Orbital Ring icon |
 | `CITADEL_BRAND_LOGO_URL` | _(empty)_ | Optional custom logo URL (`https://`, `http://`, or `/...`) |

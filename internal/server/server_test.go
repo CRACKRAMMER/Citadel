@@ -122,6 +122,15 @@ func seedUser(t *testing.T, st *store.MemoryStore, email, password, globalRole s
 	return u
 }
 
+func findSessionCookie(cookies []*http.Cookie) *http.Cookie {
+	for _, c := range cookies {
+		if (c.Name == auth.SecureSessionCookieName || c.Name == auth.SessionCookieName) && c.Value != "" {
+			return c
+		}
+	}
+	return nil
+}
+
 func loginCookieAndCSRF(t *testing.T, srv *Server, email, password string) (*http.Cookie, string) {
 	t.Helper()
 	body, _ := json.Marshal(map[string]string{
@@ -129,6 +138,7 @@ func loginCookieAndCSRF(t *testing.T, srv *Server, email, password string) (*htt
 		"password": password,
 	})
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
 	req.RemoteAddr = "127.0.0.1:4567"
 	rec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, req)
@@ -142,12 +152,10 @@ func loginCookieAndCSRF(t *testing.T, srv *Server, email, password string) (*htt
 	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || !resp.Authenticated {
 		t.Fatalf("unexpected login response: %s", rec.Body.String())
 	}
-	for _, c := range rec.Result().Cookies() {
-		if c.Name == auth.SessionCookieName {
-			return c, resp.CSRFToken
-		}
+	if c := findSessionCookie(rec.Result().Cookies()); c != nil {
+		return c, resp.CSRFToken
 	}
-	t.Fatal("missing citadel_sid cookie")
+	t.Fatal("missing session cookie")
 	return nil, ""
 }
 
@@ -233,29 +241,31 @@ func TestForwardAuthVerifyAndIntrospect(t *testing.T) {
 	super := seedUser(t, st, "super@example.com", "SuperPass!123", store.GlobalRoleSuperAdmin)
 	editor := seedUser(t, st, "editor@example.com", "EditorPass!123", store.GlobalRoleUser)
 
-	// 1. External forwarded request without internal secret must be rejected (403)
+	// 1. Request without X-Citadel-Internal-Secret must be rejected (401) even from loopback
 	reqExt := httptest.NewRequest(http.MethodGet, "/internal/v1/auth/verify?app_id=inkbranch&require_admin=1", nil)
 	reqExt.RemoteAddr = "127.0.0.1:9000"
 	reqExt.Header.Set("X-Forwarded-For", "1.2.3.4")
 	recExt := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(recExt, reqExt)
-	if recExt.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 for forwarded external request, got %d", recExt.Code)
+	if recExt.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without internal secret, got %d", recExt.Code)
 	}
 
-	// 2. Unauthenticated local request -> 401
+	// 2. Unauthenticated local request with valid internal secret -> 401
 	reqAnon := httptest.NewRequest(http.MethodGet, "/internal/v1/auth/verify?app_id=inkbranch&require_admin=1", nil)
 	reqAnon.RemoteAddr = "127.0.0.1:9000"
+	reqAnon.Header.Set("X-Citadel-Internal-Secret", cfg.InternalSecret)
 	recAnon := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(recAnon, reqAnon)
 	if recAnon.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 for unauthenticated verify, got %d", recAnon.Code)
 	}
 
-	// 3. SuperAdmin -> 200 with valid HMAC signature
+	// 3. SuperAdmin -> 200 with valid ForwardAuth v2 HMAC signature (binding Name and AllowAdmin)
 	superCookie, _ := loginCookieAndCSRF(t, srv, super.Email, "SuperPass!123")
 	reqSuper := httptest.NewRequest(http.MethodGet, "/internal/v1/auth/verify?app_id=inkplay&require_admin=1", nil)
 	reqSuper.RemoteAddr = "127.0.0.1:9000"
+	reqSuper.Header.Set("X-Citadel-Internal-Secret", cfg.InternalSecret)
 	reqSuper.AddCookie(superCookie)
 	recSuper := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(recSuper, reqSuper)
@@ -270,7 +280,11 @@ func TestForwardAuthVerifyAndIntrospect(t *testing.T) {
 		Name:        recSuper.Header().Get("X-Citadel-Name"),
 		GlobalRole:  recSuper.Header().Get("X-Citadel-Global-Role"),
 		AppRole:     recSuper.Header().Get("X-Citadel-App-Role"),
+		AllowAdmin:  recSuper.Header().Get("X-Citadel-Allow-Admin") == "true",
 		Permissions: recSuper.Header().Get("X-Citadel-Permissions"),
+	}
+	if !claims.AllowAdmin {
+		t.Fatalf("expected X-Citadel-Allow-Admin=true, got %q", recSuper.Header().Get("X-Citadel-Allow-Admin"))
 	}
 	if err := crypto.VerifyForwardAuth(cfg.HeaderHMACSecret, claims, recSuper.Header().Get("X-Citadel-Signature"), time.Now().UTC(), 60*time.Second); err != nil {
 		t.Fatalf("signature emitted by /verify failed verification: %v", err)
@@ -283,6 +297,7 @@ func TestForwardAuthVerifyAndIntrospect(t *testing.T) {
 	editorCookie, editorCSRF := loginCookieAndCSRF(t, srv, editor.Email, "EditorPass!123")
 	reqEdDenied := httptest.NewRequest(http.MethodGet, "/internal/v1/auth/verify?app_id=inkbranch&require_admin=1", nil)
 	reqEdDenied.RemoteAddr = "127.0.0.1:9000"
+	reqEdDenied.Header.Set("X-Citadel-Internal-Secret", cfg.InternalSecret)
 	reqEdDenied.AddCookie(editorCookie)
 	recEdDenied := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(recEdDenied, reqEdDenied)
@@ -300,6 +315,7 @@ func TestForwardAuthVerifyAndIntrospect(t *testing.T) {
 	})
 	reqEdOK := httptest.NewRequest(http.MethodGet, "/internal/v1/auth/verify?app_id=inkbranch&require_admin=1", nil)
 	reqEdOK.RemoteAddr = "127.0.0.1:9000"
+	reqEdOK.Header.Set("X-Citadel-Internal-Secret", cfg.InternalSecret)
 	reqEdOK.AddCookie(editorCookie)
 	recEdOK := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(recEdOK, reqEdOK)
@@ -310,8 +326,8 @@ func TestForwardAuthVerifyAndIntrospect(t *testing.T) {
 		t.Fatalf("unexpected editor headers: role=%s perms=%s", recEdOK.Header().Get("X-Citadel-App-Role"), recEdOK.Header().Get("X-Citadel-Permissions"))
 	}
 
-	// 6. Create PAT scoped only to inkbranch + content:read and introspect
-	patBody := `{"name":"CI Script","allowed_apps":["inkbranch"],"scopes":["content:read"]}`
+	// 6. Create PAT scoped only to inkbranch + content:read (with password step-up) and introspect
+	patBody := `{"name":"CI Script","allowed_apps":["inkbranch"],"scopes":["content:read"],"password":"EditorPass!123"}`
 	reqPAT := httptest.NewRequest(http.MethodPost, "/api/v1/security/pats", strings.NewReader(patBody))
 	reqPAT.AddCookie(editorCookie)
 	reqPAT.Header.Set("X-CSRF-Token", editorCSRF)
@@ -355,6 +371,7 @@ func TestForwardAuthVerifyAndIntrospect(t *testing.T) {
 	// Verify PAT via ForwardAuth Bearer header also passes for inkbranch
 	reqVerifyPAT := httptest.NewRequest(http.MethodGet, "/internal/v1/auth/verify?app_id=inkbranch&require_admin=1", nil)
 	reqVerifyPAT.RemoteAddr = "127.0.0.1:9000"
+	reqVerifyPAT.Header.Set("X-Citadel-Internal-Secret", cfg.InternalSecret)
 	reqVerifyPAT.Header.Set("Authorization", "Bearer "+patResp.PlainToken)
 	recVerifyPAT := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(recVerifyPAT, reqVerifyPAT)
@@ -518,6 +535,7 @@ func TestMFALoginRecoveryBurnCSRFAndOpenRedirect(t *testing.T) {
 
 	// Step 1 login returns mfa_required
 	reqLogin := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{"email":"mfa@example.com","password":"MfaPass!123"}`))
+	reqLogin.Header.Set("Content-Type", "application/json")
 	recLogin := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(recLogin, reqLogin)
 	var lResp struct {
@@ -537,6 +555,7 @@ func TestMFALoginRecoveryBurnCSRFAndOpenRedirect(t *testing.T) {
 		"rd":        "//evil.example.com/steal",
 	})
 	reqMFA := httptest.NewRequest(http.MethodPost, "/api/v1/auth/mfa/verify", bytes.NewReader(mfaBody))
+	reqMFA.Header.Set("Content-Type", "application/json")
 	recMFA := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(recMFA, reqMFA)
 	if recMFA.Code != http.StatusOK {
@@ -550,6 +569,7 @@ func TestMFALoginRecoveryBurnCSRFAndOpenRedirect(t *testing.T) {
 
 	// Ensure same recovery code cannot be reused
 	reqLogin2 := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{"email":"mfa@example.com","password":"MfaPass!123"}`))
+	reqLogin2.Header.Set("Content-Type", "application/json")
 	recLogin2 := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(recLogin2, reqLogin2)
 	var lResp2 struct {
@@ -560,19 +580,16 @@ func TestMFALoginRecoveryBurnCSRFAndOpenRedirect(t *testing.T) {
 		"mfa_token": lResp2.MFAToken,
 		"code":      codes[0],
 	})
+	reqReuse := httptest.NewRequest(http.MethodPost, "/api/v1/auth/mfa/verify", bytes.NewReader(reuseBody))
+	reqReuse.Header.Set("Content-Type", "application/json")
 	recReuse := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(recReuse, httptest.NewRequest(http.MethodPost, "/api/v1/auth/mfa/verify", bytes.NewReader(reuseBody)))
+	srv.Handler().ServeHTTP(recReuse, reqReuse)
 	if recReuse.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 when reusing burned recovery code, got %d", recReuse.Code)
 	}
 
 	// Ensure CSRF failure on state-changing endpoint without X-CSRF-Token
-	var sid *http.Cookie
-	for _, c := range recMFA.Result().Cookies() {
-		if c.Name == auth.SessionCookieName {
-			sid = c
-		}
-	}
+	sid := findSessionCookie(recMFA.Result().Cookies())
 	reqNoCSRF := httptest.NewRequest(http.MethodPatch, "/api/v1/admin/apps/inkplay/policy", strings.NewReader(`{"login_policy":"disabled"}`))
 	reqNoCSRF.AddCookie(sid)
 	recNoCSRF := httptest.NewRecorder()
@@ -695,6 +712,7 @@ func TestOAuthAuthorizeSignupHintAndHostedRegistrationFlow(t *testing.T) {
 	recNoTS := httptest.NewRecorder()
 	reqNoTS := httptest.NewRequest(http.MethodPost, "/api/v1/auth/register/send-code",
 		strings.NewReader(`{"email":"newplayer@example.com","client_id":"cit_app_inkplay"}`))
+	reqNoTS.Header.Set("Content-Type", "application/json")
 	reqNoTS.RemoteAddr = "203.0.113.10:1234"
 	srv.Handler().ServeHTTP(recNoTS, reqNoTS)
 	if recNoTS.Code != http.StatusBadRequest {
@@ -705,6 +723,7 @@ func TestOAuthAuthorizeSignupHintAndHostedRegistrationFlow(t *testing.T) {
 	recSend := httptest.NewRecorder()
 	reqSend := httptest.NewRequest(http.MethodPost, "/api/v1/auth/register/send-code",
 		strings.NewReader(`{"email":"NewPlayer@Example.COM","client_id":"cit_app_inkplay","turnstile_token":"ok_tok"}`))
+	reqSend.Header.Set("Content-Type", "application/json")
 	reqSend.RemoteAddr = "203.0.113.10:1234"
 	srv.Handler().ServeHTTP(recSend, reqSend)
 	if recSend.Code != http.StatusOK {
@@ -723,6 +742,7 @@ func TestOAuthAuthorizeSignupHintAndHostedRegistrationFlow(t *testing.T) {
 	recCooldown := httptest.NewRecorder()
 	reqCooldown := httptest.NewRequest(http.MethodPost, "/api/v1/auth/register/send-code",
 		strings.NewReader(`{"email":"newplayer@example.com","client_id":"cit_app_inkplay","turnstile_token":"ok_tok2"}`))
+	reqCooldown.Header.Set("Content-Type", "application/json")
 	reqCooldown.RemoteAddr = "203.0.113.10:1234"
 	srv.Handler().ServeHTTP(recCooldown, reqCooldown)
 	if recCooldown.Code != http.StatusTooManyRequests {
@@ -739,6 +759,7 @@ func TestOAuthAuthorizeSignupHintAndHostedRegistrationFlow(t *testing.T) {
 	})
 	recVerify := httptest.NewRecorder()
 	reqVerify := httptest.NewRequest(http.MethodPost, "/api/v1/auth/register/verify", bytes.NewReader(verifyBody))
+	reqVerify.Header.Set("Content-Type", "application/json")
 	reqVerify.RemoteAddr = "203.0.113.10:1234"
 	srv.Handler().ServeHTTP(recVerify, reqVerify)
 	if recVerify.Code != http.StatusCreated {
@@ -758,12 +779,7 @@ func TestOAuthAuthorizeSignupHintAndHostedRegistrationFlow(t *testing.T) {
 		t.Fatalf("expected verified user role, got %+v err=%v", u, err)
 	}
 
-	var sid *http.Cookie
-	for _, c := range recVerify.Result().Cookies() {
-		if c.Name == auth.SessionCookieName {
-			sid = c
-		}
-	}
+	sid := findSessionCookie(recVerify.Result().Cookies())
 	if sid == nil {
 		t.Fatal("expected session cookie after registration")
 	}
@@ -911,6 +927,7 @@ func TestPasswordResetRestrictionsAndSuccess(t *testing.T) {
 		})
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/password-reset/send-code", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
 		req.RemoteAddr = "198.51.100.5:9000"
 		srv.Handler().ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
@@ -927,6 +944,7 @@ func TestPasswordResetRestrictionsAndSuccess(t *testing.T) {
 	recSend := httptest.NewRecorder()
 	reqSend := httptest.NewRequest(http.MethodPost, "/api/v1/auth/password-reset/send-code",
 		strings.NewReader(`{"email":"plainuser@example.com","turnstile_token":"tok_ok"}`))
+	reqSend.Header.Set("Content-Type", "application/json")
 	reqSend.RemoteAddr = "198.51.100.5:9000"
 	srv.Handler().ServeHTTP(recSend, reqSend)
 	if recSend.Code != http.StatusOK || len(mm.Sent()) != 1 {
@@ -941,6 +959,7 @@ func TestPasswordResetRestrictionsAndSuccess(t *testing.T) {
 	})
 	recConf := httptest.NewRecorder()
 	reqConf := httptest.NewRequest(http.MethodPost, "/api/v1/auth/password-reset/confirm", bytes.NewReader(confBody))
+	reqConf.Header.Set("Content-Type", "application/json")
 	reqConf.RemoteAddr = "198.51.100.5:9000"
 	srv.Handler().ServeHTTP(recConf, reqConf)
 	if recConf.Code != http.StatusOK {
@@ -1080,6 +1099,7 @@ func TestPublicBrandingAndHTMLInjection(t *testing.T) {
 	// English OTP email via X-Citadel-Lang header
 	reqSendEN := httptest.NewRequest(http.MethodPost, "/api/v1/auth/register/send-code",
 		strings.NewReader(`{"email":"enuser@example.com","client_id":"cit_app_inkplay"}`))
+	reqSendEN.Header.Set("Content-Type", "application/json")
 	reqSendEN.Header.Set("X-Citadel-Lang", "en")
 	reqSendEN.RemoteAddr = "198.51.100.89:9000"
 	recSendEN := httptest.NewRecorder()
@@ -1111,6 +1131,7 @@ func TestPublicBrandingAndHTMLInjection(t *testing.T) {
 	recDup := httptest.NewRecorder()
 	reqDup := httptest.NewRequest(http.MethodPost, "/api/v1/auth/register/send-code",
 		strings.NewReader(`{"email":"dup@example.com","client_id":"cit_app_inkplay"}`))
+	reqDup.Header.Set("Content-Type", "application/json")
 	reqDup.RemoteAddr = "198.51.100.88:9000"
 	srvCustom.Handler().ServeHTTP(recDup, reqDup)
 	if recDup.Code != http.StatusConflict || !strings.Contains(recDup.Body.String(), "ACME") {
@@ -1687,7 +1708,7 @@ func TestSecurityHardeningRegressions(t *testing.T) {
 	u := seedUser(t, st, "sec-hardening@example.com", "StrongPass!234", store.GlobalRoleUser)
 	cookie, csrf := loginCookieAndCSRF(t, srv, u.Email, "StrongPass!234")
 
-	reqSetup1 := httptest.NewRequest(http.MethodPost, "/api/v1/security/totp/setup", nil)
+	reqSetup1 := httptest.NewRequest(http.MethodPost, "/api/v1/security/totp/setup", strings.NewReader(`{"password":"StrongPass!234"}`))
 	reqSetup1.AddCookie(cookie)
 	reqSetup1.Header.Set("X-CSRF-Token", csrf)
 	recSetup1 := httptest.NewRecorder()
@@ -1712,7 +1733,7 @@ func TestSecurityHardeningRegressions(t *testing.T) {
 		t.Fatalf("totp enable failed: %d %s", recEn.Code, recEn.Body.String())
 	}
 
-	reqBypass := httptest.NewRequest(http.MethodPost, "/api/v1/security/totp/setup", nil)
+	reqBypass := httptest.NewRequest(http.MethodPost, "/api/v1/security/totp/setup", strings.NewReader(`{"password":"StrongPass!234"}`))
 	reqBypass.AddCookie(cookie)
 	reqBypass.Header.Set("X-CSRF-Token", csrf)
 	recBypass := httptest.NewRecorder()
@@ -1727,6 +1748,7 @@ func TestSecurityHardeningRegressions(t *testing.T) {
 
 	// 3. MFA challenge burns after 5 failed attempts on a single mfa_token
 	reqLogin := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{"email":"sec-hardening@example.com","password":"StrongPass!234"}`))
+	reqLogin.Header.Set("Content-Type", "application/json")
 	reqLogin.RemoteAddr = "127.0.0.1:4444"
 	recLogin := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(recLogin, reqLogin)
@@ -1739,6 +1761,7 @@ func TestSecurityHardeningRegressions(t *testing.T) {
 	}
 	for i := 0; i < 5; i++ {
 		badMFA := httptest.NewRequest(http.MethodPost, "/api/v1/auth/mfa/verify", strings.NewReader(`{"mfa_token":"`+mfaResp.MFAToken+`","code":"000000"}`))
+		badMFA.Header.Set("Content-Type", "application/json")
 		badMFA.RemoteAddr = "203.0.113.10:1234"
 		recBad := httptest.NewRecorder()
 		srv.Handler().ServeHTTP(recBad, badMFA)
@@ -1749,6 +1772,7 @@ func TestSecurityHardeningRegressions(t *testing.T) {
 	// 6th attempt even with valid code must fail because challenge was burned
 	validNow, _ := totp.GenerateCode(setup1.Secret, time.Now().UTC())
 	burnedMFA := httptest.NewRequest(http.MethodPost, "/api/v1/auth/mfa/verify", strings.NewReader(`{"mfa_token":"`+mfaResp.MFAToken+`","code":"`+validNow+`"}`))
+	burnedMFA.Header.Set("Content-Type", "application/json")
 	burnedMFA.RemoteAddr = "203.0.113.11:1234"
 	recBurned := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(recBurned, burnedMFA)
@@ -1758,6 +1782,7 @@ func TestSecurityHardeningRegressions(t *testing.T) {
 
 	// 4. Passkey login begin must not enumerate nonexistent emails
 	pkReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/passkey/login/begin", strings.NewReader(`{"email":"nobody-exists@example.com"}`))
+	pkReq.Header.Set("Content-Type", "application/json")
 	pkReq.RemoteAddr = "203.0.113.22:1234"
 	pkRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(pkRec, pkReq)
@@ -1774,13 +1799,13 @@ func TestSecurityHardeningRegressions(t *testing.T) {
 		t.Fatalf("POST /api/v1/auth/logout without CSRF must return 403, got %d", recLogoutNoCSRF.Code)
 	}
 
-	// 6. POST /internal/v1/oauth/token rejects unauthenticated external peers
+	// 6. POST /internal/v1/oauth/token rejects unauthenticated callers (401)
 	extTok := httptest.NewRequest(http.MethodPost, "/internal/v1/oauth/token", strings.NewReader(`{"grant_type":"refresh_token"}`))
 	extTok.RemoteAddr = "198.51.100.88:5555"
 	recExtTok := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(recExtTok, extTok)
-	if recExtTok.Code != http.StatusForbidden {
-		t.Fatalf("external peer without secret on /internal/v1/oauth/token must get 403, got %d", recExtTok.Code)
+	if recExtTok.Code != http.StatusUnauthorized {
+		t.Fatalf("caller without secret on /internal/v1/oauth/token must get 401, got %d", recExtTok.Code)
 	}
 
 	// 7. Password change revokes active OAuth tokens & rejects >128-char passwords
@@ -1872,7 +1897,9 @@ func TestSecurityHardeningBatch2(t *testing.T) {
 
 	// 2. Register send-code fails closed with 403 before invoking Turnstile when disabled
 	recReg := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(recReg, httptest.NewRequest(http.MethodPost, "/api/v1/auth/register/send-code", strings.NewReader(`{"email":"new@example.com"}`)))
+	reqReg := httptest.NewRequest(http.MethodPost, "/api/v1/auth/register/send-code", strings.NewReader(`{"email":"new@example.com"}`))
+	reqReg.Header.Set("Content-Type", "application/json")
+	srv.Handler().ServeHTTP(recReg, reqReg)
 	if recReg.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 when registration disabled, got %d %s", recReg.Code, recReg.Body.String())
 	}
@@ -1889,6 +1916,7 @@ func TestSecurityHardeningBatch2(t *testing.T) {
 
 	loginUser := func(email string) (*http.Cookie, string) {
 		r := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{"email":"`+email+`","password":"ValidPass!234"}`))
+		r.Header.Set("Content-Type", "application/json")
 		r.RemoteAddr = "203.0.113.55:1234"
 		rec := httptest.NewRecorder()
 		srv.Handler().ServeHTTP(rec, r)
@@ -1897,7 +1925,7 @@ func TestSecurityHardeningBatch2(t *testing.T) {
 		}
 		var out map[string]any
 		_ = json.Unmarshal(rec.Body.Bytes(), &out)
-		return rec.Result().Cookies()[0], out["csrf_token"].(string)
+		return findSessionCookie(rec.Result().Cookies()), out["csrf_token"].(string)
 	}
 
 	// 4. GET /api/v1/launcher redacts internal app fields for normal users
@@ -1973,19 +2001,37 @@ func TestSecurityHardeningBatch2(t *testing.T) {
 	if recRef1.Code != http.StatusOK {
 		t.Fatalf("first refresh failed: %d %s", recRef1.Code, recRef1.Body.String())
 	}
+	// Replaying the rotated refresh token must fail 400 AND revoke the newly issued token in the same family
 	recRef2 := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(recRef2, httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(refBody)))
 	if recRef2.Code != http.StatusBadRequest {
 		t.Fatalf("replayed refresh token must fail 400, got %d", recRef2.Code)
 	}
-
-	// Disable login_policy on inkplay -> userinfo must return 403
 	var refreshed map[string]any
 	_ = json.Unmarshal(recRef1.Body.Bytes(), &refreshed)
-	newAT := refreshed["access_token"].(string)
+	revokedAT := refreshed["access_token"].(string)
+	reqUIRevoked := httptest.NewRequest(http.MethodGet, "/api/v1/oauth/userinfo", nil)
+	reqUIRevoked.Header.Set("Authorization", "Bearer "+revokedAT)
+	recUIRevoked := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recUIRevoked, reqUIRevoked)
+	if recUIRevoked.Code != http.StatusUnauthorized {
+		t.Fatalf("access token from replayed refresh family must be revoked (401), got %d %s", recUIRevoked.Code, recUIRevoked.Body.String())
+	}
+
+	// Disable login_policy on inkplay -> userinfo with a fresh non-compromised token must return 403
+	_ = st.CreateOAuthToken(context.Background(), store.OAuthToken{
+		ID:               uuid.New(),
+		UserID:           normalU.ID,
+		AppID:            "inkplay",
+		AccessTokenHash:  crypto.HashToken("cit_at_policy_check"),
+		RefreshTokenHash: crypto.HashToken("cit_rt_policy_check"),
+		Scopes:           []string{"profile"},
+		ExpiresAt:        now.Add(time.Hour),
+		RefreshExpiresAt: &refExp,
+	})
 	_, _ = st.UpdateAppPolicies(context.Background(), "inkplay", store.LoginPolicyDisabled, "")
 	reqUI := httptest.NewRequest(http.MethodGet, "/api/v1/oauth/userinfo", nil)
-	reqUI.Header.Set("Authorization", "Bearer "+newAT)
+	reqUI.Header.Set("Authorization", "Bearer cit_at_policy_check")
 	recUI := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(recUI, reqUI)
 	if recUI.Code != http.StatusForbidden {
@@ -2014,8 +2060,8 @@ func TestSecurityHardeningBatch2(t *testing.T) {
 	if err := authSvc.EnableTOTP(context.Background(), normalU.ID, code); err != nil {
 		t.Fatalf("enable totp: %v", err)
 	}
-	// Replaying the exact same TOTP code in VerifyUserTOTPOrPassword within the same window must fail
-	if ok, _ := authSvc.VerifyUserTOTPOrPassword(context.Background(), &normalU, "", code); ok {
+	// Replaying the exact same TOTP code in VerifyTOTPDisableStepUp within the same window must fail
+	if ok, _ := authSvc.VerifyTOTPDisableStepUp(context.Background(), &normalU, "ValidPass!234", code); ok {
 		t.Fatalf("replayed TOTP code must be rejected within the same validity window")
 	}
 	if ok, err := crypto.VerifyPassword("ValidPass!234", "$argon2id$v=19$m=9999999,t=3,p=4$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"); ok || err == nil {

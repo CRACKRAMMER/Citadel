@@ -5,15 +5,22 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"html"
 	"io"
 	"io/fs"
+	"log"
+	"mime"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
+	"path"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/CRACKRAMMER/Citadel/internal/auth"
@@ -32,6 +39,11 @@ type ctxKey string
 
 const principalCtxKey ctxKey = "citadel_principal"
 
+const (
+	defaultMaxBodyBytes  int64 = 64 << 10 // 64 KiB for auth/API endpoints
+	registerMaxBodyBytes int64 = 1 << 20  // 1 MiB for app manifest registration
+)
+
 type healthProbeResult struct {
 	Status    string    `json:"health_status"` // "healthy", "unhealthy", "unknown"
 	CheckedAt time.Time `json:"checked_at"`
@@ -49,8 +61,9 @@ type Server struct {
 	router            *chi.Mux
 	httpClient        *http.Client
 
-	healthMu    sync.Mutex
-	healthCache map[string]healthProbeResult
+	healthMu       sync.Mutex
+	healthCache    map[string]healthProbeResult
+	healthInFlight map[string]chan struct{}
 }
 
 // Option customizes optional Server dependencies (used for wiring and tests).
@@ -74,26 +87,64 @@ func WithTurnstile(v turnstile.Verifier) Option {
 	}
 }
 
+func isBlockedProbeAddr(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	// Block cloud metadata / link-local, multicast, and unspecified addresses.
+	// Loopback and RFC1918 private addresses are intentionally allowed for local/Docker downstream health checks.
+	if !ip.IsValid() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() {
+		return true
+	}
+	return false
+}
+
+func newSafeProbeHTTPClient() *http.Client {
+	dialer := &net.Dialer{
+		Timeout: 1200 * time.Millisecond,
+		Control: func(_ string, address string, _ syscall.RawConn) error {
+			host, _, err := net.SplitHostPort(address)
+			if err != nil {
+				return err
+			}
+			addr, err := netip.ParseAddr(host)
+			if err != nil {
+				return errors.New("invalid health probe target IP")
+			}
+			if isBlockedProbeAddr(addr) {
+				return errors.New("health probe target address blocked")
+			}
+			return nil
+		},
+	}
+	return &http.Client{
+		Timeout: 1500 * time.Millisecond,
+		Transport: &http.Transport{
+			DialContext:         dialer.DialContext,
+			MaxIdleConns:        16,
+			IdleConnTimeout:     30 * time.Second,
+			TLSHandshakeTimeout: 1500 * time.Millisecond,
+		},
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
 func New(cfg *config.Config, st store.Store, authSvc *auth.Service, distFS fs.FS, opts ...Option) *Server {
 	m, err := mailer.NewFromConfig(cfg)
 	if err != nil {
 		m = &mailer.DisabledMailer{}
 	}
 	s := &Server{
-		cfg:         cfg,
-		store:       st,
-		auth:        authSvc,
-		mailer:      m,
-		turnstile:   turnstile.NewFromConfig(cfg),
-		distFS:      distFS,
-		router:      chi.NewRouter(),
-		httpClient: &http.Client{
-			Timeout: 1500 * time.Millisecond,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		},
-		healthCache: make(map[string]healthProbeResult),
+		cfg:            cfg,
+		store:          st,
+		auth:           authSvc,
+		mailer:         m,
+		turnstile:      turnstile.NewFromConfig(cfg),
+		distFS:         distFS,
+		router:         chi.NewRouter(),
+		httpClient:     newSafeProbeHTTPClient(),
+		healthCache:    make(map[string]healthProbeResult),
+		healthInFlight: make(map[string]chan struct{}),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -152,6 +203,7 @@ func (s *Server) Handler() http.Handler {
 func (s *Server) routes() {
 	r := s.router
 	r.Use(middleware.Recoverer)
+	r.Use(s.bodyLimitMiddleware)
 	r.Use(s.securityHeadersMiddleware)
 
 	// Health check
@@ -161,7 +213,7 @@ func (s *Server) routes() {
 	r.Post("/internal/v1/apps/register", s.withInternalAuth(s.handleInternalAppRegister))
 	r.Get("/internal/v1/auth/verify", s.handleInternalAuthVerify)
 	r.Post("/internal/v1/auth/introspect", s.withInternalAuth(s.handleInternalAuthIntrospect))
-	r.Post("/internal/v1/oauth/token", s.handleInternalOAuthToken)
+	r.Post("/internal/v1/oauth/token", s.withInternalAuth(s.handleInternalOAuthToken))
 	r.Post("/internal/v1/auth/register/send-code", s.withInternalAuth(s.handleInternalRegisterSendCode))
 	r.Post("/internal/v1/auth/register/verify", s.withInternalAuth(s.handleInternalRegisterVerify))
 
@@ -182,16 +234,22 @@ func (s *Server) routes() {
 	r.Route("/api/v1", func(api chi.Router) {
 		api.Use(noStoreMiddleware)
 		api.Get("/auth/me", s.handleAuthMe)
-		api.Post("/auth/login", s.handleAuthLogin)
-		api.Post("/auth/mfa/verify", s.handleAuthMFAVerify)
 		api.Get("/auth/register/context", s.handleAuthRegisterContext)
-		api.Post("/auth/register/send-code", s.handleAuthRegisterSendCode)
-		api.Post("/auth/register/verify", s.handleAuthRegisterVerify)
 		api.Get("/auth/password-reset/context", s.handleAuthPasswordResetContext)
-		api.Post("/auth/password-reset/send-code", s.handleAuthPasswordResetSendCode)
-		api.Post("/auth/password-reset/confirm", s.handleAuthPasswordResetConfirm)
-		api.Post("/auth/passkey/login/begin", s.handlePasskeyLoginBegin)
-		api.Post("/auth/passkey/login/finish", s.handlePasskeyLoginFinish)
+
+		// Pre-auth JSON POST routes enforce same-origin + JSON Content-Type to prevent login/registration CSRF.
+		api.Group(func(pre chi.Router) {
+			pre.Use(s.requireSameOriginJSON)
+			pre.Post("/auth/login", s.handleAuthLogin)
+			pre.Post("/auth/mfa/verify", s.handleAuthMFAVerify)
+			pre.Post("/auth/register/send-code", s.handleAuthRegisterSendCode)
+			pre.Post("/auth/register/verify", s.handleAuthRegisterVerify)
+			pre.Post("/auth/password-reset/send-code", s.handleAuthPasswordResetSendCode)
+			pre.Post("/auth/password-reset/confirm", s.handleAuthPasswordResetConfirm)
+			pre.Post("/auth/passkey/login/begin", s.handlePasskeyLoginBegin)
+			pre.Post("/auth/passkey/login/finish", s.handlePasskeyLoginFinish)
+		})
+
 		api.With(s.withSessionAuth(true)).Post("/auth/logout", s.handleAuthLogout)
 
 		api.With(s.withSessionAuth(false)).Get("/launcher", s.handleLauncher)
@@ -242,6 +300,47 @@ func (s *Server) routes() {
 	r.Handle("/assets/*", s.handleAssets())
 	r.Get("/forbidden", s.handleForbiddenSPA)
 	r.NotFound(s.handleSPAFallback)
+}
+
+func (s *Server) bodyLimitMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Body != nil {
+			limit := defaultMaxBodyBytes
+			if r.URL.Path == "/internal/v1/apps/register" {
+				limit = registerMaxBodyBytes
+			}
+			r.Body = http.MaxBytesReader(w, r.Body, limit)
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) requireSameOriginJSON(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch || r.Method == http.MethodDelete {
+			if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+				if !s.auth.IsAllowedSelfOrigin(origin, r) {
+					writeError(w, http.StatusForbidden, "origin_forbidden", "cross-origin request rejected")
+					return
+				}
+			}
+			if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs != "" && sfs != "same-origin" && sfs != "none" {
+				writeError(w, http.StatusForbidden, "origin_forbidden", "cross-site request rejected")
+				return
+			}
+			ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+			if ct != "" {
+				if !strings.HasPrefix(ct, "application/json") {
+					writeError(w, http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be application/json")
+					return
+				}
+			} else if r.ContentLength > 0 {
+				writeError(w, http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be application/json")
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (s *Server) securityHeadersMiddleware(next http.Handler) http.Handler {
@@ -414,7 +513,7 @@ func isNativeOrLoopbackRedirectURI(raw string) bool {
 	scheme := strings.ToLower(u.Scheme)
 	if scheme != "http" && scheme != "https" {
 		switch scheme {
-		case "javascript", "data", "vbscript", "file":
+		case "javascript", "data", "vbscript", "file", "blob", "about", "mailto", "tel", "sms", "ftp":
 			return false
 		default:
 			return u.Host != "" || u.Opaque != "" || u.Path != ""
@@ -469,10 +568,38 @@ func (s *Server) handleAssets() http.Handler {
 	if err != nil {
 		return http.NotFoundHandler()
 	}
-	fileSrv := http.StripPrefix("/assets/", http.FileServer(http.FS(sub)))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		rel := strings.TrimPrefix(r.URL.Path, "/assets/")
+		cleaned := strings.TrimPrefix(path.Clean("/"+rel), "/")
+		if cleaned == "" || cleaned == "." || strings.Contains(cleaned, "..") {
+			http.NotFound(w, r)
+			return
+		}
+		f, err := sub.Open(cleaned)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		defer f.Close()
+		info, err := f.Stat()
+		if err != nil || info.IsDir() {
+			http.NotFound(w, r)
+			return
+		}
+		rs, ok := f.(io.ReadSeeker)
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		if ct := mime.TypeByExtension(filepath.Ext(cleaned)); ct != "" {
+			w.Header().Set("Content-Type", ct)
+		}
 		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-		fileSrv.ServeHTTP(w, r)
+		http.ServeContent(w, r, info.Name(), info.ModTime(), rs)
 	})
 }
 
@@ -489,11 +616,7 @@ func (s *Server) handleSPAFallback(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "route not found")
 		return
 	}
-	status := http.StatusOK
-	if strings.TrimSpace(r.Header.Get("X-Citadel-Error-Status")) == "403" {
-		status = http.StatusForbidden
-	}
-	s.serveSPAIndex(w, status)
+	s.serveSPAIndex(w, http.StatusOK)
 }
 
 func (s *Server) handlePublicBranding(w http.ResponseWriter, r *http.Request) {
@@ -674,11 +797,42 @@ func (s *Server) probeAppHealth(ctx context.Context, app store.App) string {
 	}
 	now := time.Now().UTC()
 	s.healthMu.Lock()
-	cached, ok := s.healthCache[app.AppID]
-	s.healthMu.Unlock()
-	if ok && now.Sub(cached.CheckedAt) < 15*time.Second {
+	if len(s.healthCache) > 256 {
+		for k, v := range s.healthCache {
+			if now.Sub(v.CheckedAt) > 5*time.Minute {
+				delete(s.healthCache, k)
+			}
+		}
+	}
+	if cached, ok := s.healthCache[app.AppID]; ok && now.Sub(cached.CheckedAt) < 15*time.Second {
+		s.healthMu.Unlock()
 		return cached.Status
 	}
+	if ch, running := s.healthInFlight[app.AppID]; running {
+		s.healthMu.Unlock()
+		select {
+		case <-ch:
+			s.healthMu.Lock()
+			cached := s.healthCache[app.AppID]
+			s.healthMu.Unlock()
+			if cached.Status != "" {
+				return cached.Status
+			}
+			return "unknown"
+		case <-ctx.Done():
+			return "unknown"
+		}
+	}
+	done := make(chan struct{})
+	s.healthInFlight[app.AppID] = done
+	s.healthMu.Unlock()
+
+	defer func() {
+		s.healthMu.Lock()
+		delete(s.healthInFlight, app.AppID)
+		close(done)
+		s.healthMu.Unlock()
+	}()
 
 	probeCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 	defer cancel()
@@ -696,9 +850,25 @@ func (s *Server) probeAppHealth(ctx context.Context, app store.App) string {
 	}
 
 	s.healthMu.Lock()
-	s.healthCache[app.AppID] = healthProbeResult{Status: status, CheckedAt: now}
+	s.healthCache[app.AppID] = healthProbeResult{Status: status, CheckedAt: time.Now().UTC()}
 	s.healthMu.Unlock()
 	return status
+}
+
+func writeInternalError(w http.ResponseWriter, code, publicMsg string, err error) {
+	if err != nil {
+		log.Printf("citadel internal error [%s]: %v", code, err)
+	}
+	writeError(w, http.StatusInternalServerError, code, publicMsg)
+}
+
+func truncateAuditStr(s string, maxRunes int) string {
+	s = strings.ToValidUTF8(strings.TrimSpace(s), "")
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	return string(runes[:maxRunes])
 }
 
 func (s *Server) recordAudit(ctx context.Context, r *http.Request, actor *store.User, action, targetAppID string, targetUserID *uuid.UUID, meta map[string]any) {

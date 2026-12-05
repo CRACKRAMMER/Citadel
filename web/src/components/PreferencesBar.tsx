@@ -1,7 +1,7 @@
 import { Fragment, useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { ChevronDown, Globe, Monitor, Moon, Sun } from "lucide-react";
 import { useBackground } from "../lib/background";
-import { type BackgroundPreset } from "../lib/branding";
+import { toSafeCssUrl, type BackgroundPreset } from "../lib/branding";
 import { useTheme, type ThemeChoice } from "../lib/theme";
 import { useI18n, type LangChoice } from "../lib/i18n";
 
@@ -425,8 +425,8 @@ export function PreferencesBar({ placement = "topbar" }: PreferencesBarProps) {
         className="bg-swatch-preview"
         data-bg={bg}
         style={
-          bg === "custom" && customImageUrl
-            ? { backgroundImage: `url("${customImageUrl.replace(/"/g, "%22")}")` }
+          bg === "custom" && toSafeCssUrl(customImageUrl)
+            ? { backgroundImage: toSafeCssUrl(customImageUrl) }
             : undefined
         }
       />

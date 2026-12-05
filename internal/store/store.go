@@ -13,6 +13,10 @@ import (
 var (
 	ErrNotFound             = errors.New("not found")
 	ErrConflict             = errors.New("conflict")
+	ErrLimitReached         = errors.New("limit reached")
+	ErrTOTPAlreadyEnabled   = errors.New("totp already enabled")
+	ErrRefreshTokenReused   = errors.New("refresh token reused")
+	ErrResetNotEligible     = errors.New("password reset not eligible")
 	ErrCodeCooldown         = errors.New("verification code cooldown")
 	ErrInvalidOrExpiredCode = errors.New("invalid or expired verification code")
 )
@@ -66,6 +70,7 @@ type TOTPRecord struct {
 	RecoveryCodeHashes []string   `json:"-"`
 	Enabled            bool       `json:"enabled"`
 	VerifiedAt         *time.Time `json:"verified_at,omitempty"`
+	LastUsedStep       int64      `json:"-"`
 }
 
 type PasskeyRecord struct {
@@ -222,6 +227,8 @@ type OAuthToken struct {
 	Scopes           []string   `json:"scopes"`
 	ExpiresAt        time.Time  `json:"expires_at"`
 	RefreshExpiresAt *time.Time `json:"refresh_expires_at,omitempty"`
+	FamilyID         *uuid.UUID `json:"-"`
+	FamilyExpiresAt  *time.Time `json:"-"`
 	RevokedAt        *time.Time `json:"revoked_at,omitempty"`
 	CreatedAt        time.Time  `json:"created_at"`
 }
@@ -282,14 +289,17 @@ type Store interface {
 	GetUserByID(ctx context.Context, id uuid.UUID) (*User, error)
 	GetUserByEmail(ctx context.Context, email string) (*User, error)
 	ListUsers(ctx context.Context) ([]User, error)
+	ListSuperAdmins(ctx context.Context) ([]User, error)
 	CountSuperAdmins(ctx context.Context) (int, error)
 	UpdateUserAdmin(ctx context.Context, id uuid.UUID, name, globalRole string, disabled bool) error
 	UpdateUserPassword(ctx context.Context, id uuid.UUID, passwordHash string) error
+	UpdateUserPasswordIfResetEligible(ctx context.Context, id uuid.UUID, passwordHash string) error
 
 	// Sessions
 	CreateSession(ctx context.Context, s Session) error
 	GetSessionByTokenHash(ctx context.Context, tokenHash string) (*Session, error)
 	TouchSession(ctx context.Context, id uuid.UUID, seenAt time.Time) error
+	MarkSessionMFAVerified(ctx context.Context, id uuid.UUID) error
 	ListSessionsByUser(ctx context.Context, userID uuid.UUID) ([]Session, error)
 	DeleteSession(ctx context.Context, id uuid.UUID) error
 	DeleteSessionByIDForUser(ctx context.Context, id, userID uuid.UUID) error
@@ -299,14 +309,19 @@ type Store interface {
 	// TOTP
 	GetTOTP(ctx context.Context, userID uuid.UUID) (*TOTPRecord, error)
 	UpsertTOTP(ctx context.Context, rec TOTPRecord) error
+	UpsertPendingTOTP(ctx context.Context, rec TOTPRecord) error
+	AdvanceTOTPStep(ctx context.Context, userID uuid.UUID, step int64) (bool, error)
+	ConsumeRecoveryCode(ctx context.Context, userID uuid.UUID, codeHash string) (bool, error)
 	DeleteTOTP(ctx context.Context, userID uuid.UUID) error
 	ListEnabledTOTPUsers(ctx context.Context) (map[uuid.UUID]bool, error)
 
 	// Passkeys
 	CreatePasskey(ctx context.Context, rec PasskeyRecord) error
+	CreatePasskeyWithLimit(ctx context.Context, rec PasskeyRecord, maxPerUser int) error
 	ListPasskeys(ctx context.Context, userID uuid.UUID) ([]PasskeyRecord, error)
 	GetUserIDByCredentialID(ctx context.Context, credID []byte) (*uuid.UUID, error)
 	UpdatePasskeySignCount(ctx context.Context, credID []byte, signCount uint32, usedAt time.Time) error
+	UpdatePasskeyAfterLogin(ctx context.Context, credID, credJSON []byte, signCount uint32, usedAt time.Time) error
 	DeletePasskey(ctx context.Context, id, userID uuid.UUID) error
 	CountPasskeysByUser(ctx context.Context) (map[uuid.UUID]int, error)
 
@@ -325,10 +340,12 @@ type Store interface {
 	ListUserAppGrantsByUser(ctx context.Context, userID uuid.UUID) ([]UserAppGrant, error)
 	UpsertUserAppGrant(ctx context.Context, grant UserAppGrant) (UserAppGrant, error)
 	EnsureUserAppGrantIfAbsent(ctx context.Context, grant UserAppGrant) error
+	RevokeAdminGrantsByUser(ctx context.Context, userID uuid.UUID) error
 
 	// OAuth2
 	CreateOAuthCode(ctx context.Context, code OAuthCode) error
 	ConsumeOAuthCode(ctx context.Context, codeHash string, now time.Time) (*OAuthCode, error)
+	DeleteOAuthCodesByUser(ctx context.Context, userID uuid.UUID) error
 	CreateOAuthToken(ctx context.Context, tok OAuthToken) error
 	GetOAuthTokenByAccessHash(ctx context.Context, hash string) (*OAuthToken, error)
 	GetOAuthTokenByRefreshHash(ctx context.Context, hash string) (*OAuthToken, error)
@@ -341,10 +358,12 @@ type Store interface {
 
 	// PATs
 	CreatePAT(ctx context.Context, pat PersonalAccessToken) error
+	CreatePATWithLimit(ctx context.Context, pat PersonalAccessToken, maxActive int) error
 	GetPATByHash(ctx context.Context, hash string) (*PersonalAccessToken, error)
 	TouchPAT(ctx context.Context, id uuid.UUID, usedAt time.Time) error
 	ListPATsByUser(ctx context.Context, userID uuid.UUID) ([]PersonalAccessToken, error)
 	RevokePAT(ctx context.Context, id, userID uuid.UUID, revokedAt time.Time) error
+	RevokePATsByUser(ctx context.Context, userID uuid.UUID, revokedAt time.Time) error
 
 	// Email Verification Codes
 	IssueEmailVerificationCode(ctx context.Context, rec EmailVerificationCode, resendCooldown time.Duration) (EmailVerificationCode, error)

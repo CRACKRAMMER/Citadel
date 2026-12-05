@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -83,8 +84,22 @@ type CloudflareVerifier struct {
 
 // NewCloudflare constructs a CloudflareVerifier.
 func NewCloudflare(siteKey, secretKey string, allowedHostnames []string, client *http.Client) *CloudflareVerifier {
+	var httpClient *http.Client
 	if client == nil {
-		client = &http.Client{Timeout: 5 * time.Second}
+		httpClient = &http.Client{
+			Timeout: 5 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+	} else {
+		cp := *client
+		if cp.CheckRedirect == nil {
+			cp.CheckRedirect = func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			}
+		}
+		httpClient = &cp
 	}
 	hosts := make(map[string]struct{}, len(allowedHostnames))
 	for _, h := range allowedHostnames {
@@ -97,7 +112,7 @@ func NewCloudflare(siteKey, secretKey string, allowedHostnames []string, client 
 		secretKey:        strings.TrimSpace(secretKey),
 		allowedHostnames: hosts,
 		verifyURL:        "https://challenges.cloudflare.com/turnstile/v0/siteverify",
-		client:           client,
+		client:           httpClient,
 	}
 }
 
@@ -105,6 +120,9 @@ func (c *CloudflareVerifier) Enabled() bool   { return true }
 func (c *CloudflareVerifier) SiteKey() string { return c.siteKey }
 
 func (c *CloudflareVerifier) Verify(ctx context.Context, token, remoteIP, expectedAction string) error {
+	if len(c.allowedHostnames) == 0 {
+		return fmt.Errorf("%w: no allowed turnstile hostnames configured", ErrVerificationFailed)
+	}
 	token = strings.TrimSpace(token)
 	if token == "" {
 		return ErrTokenRequired
@@ -136,7 +154,7 @@ func (c *CloudflareVerifier) Verify(ctx context.Context, token, remoteIP, expect
 	}
 
 	var parsed siteverifyResponse
-	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&parsed); err != nil {
 		return fmt.Errorf("%w: invalid response: %v", ErrVerificationFailed, err)
 	}
 	if !parsed.Success {
@@ -145,11 +163,9 @@ func (c *CloudflareVerifier) Verify(ctx context.Context, token, remoteIP, expect
 	if expectedAction != "" && parsed.Action != expectedAction {
 		return fmt.Errorf("%w: action mismatch %q", ErrVerificationFailed, parsed.Action)
 	}
-	if len(c.allowedHostnames) > 0 {
-		host := strings.ToLower(strings.TrimSpace(parsed.Hostname))
-		if _, ok := c.allowedHostnames[host]; !ok {
-			return fmt.Errorf("%w: hostname mismatch %q", ErrVerificationFailed, parsed.Hostname)
-		}
+	host := strings.ToLower(strings.TrimSpace(parsed.Hostname))
+	if _, ok := c.allowedHostnames[host]; !ok {
+		return fmt.Errorf("%w: hostname mismatch %q", ErrVerificationFailed, parsed.Hostname)
 	}
 	return nil
 }

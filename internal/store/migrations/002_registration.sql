@@ -16,9 +16,6 @@ BEGIN
         ALTER TABLE citadel.apps
             ADD COLUMN registration_policy TEXT NOT NULL DEFAULT 'disabled'
             CHECK (registration_policy IN ('open', 'disabled'));
-        UPDATE citadel.apps
-            SET registration_policy = 'open'
-            WHERE app_id = 'inkplay' AND login_policy = 'open';
     END IF;
 END
 $$;

@@ -5,13 +5,17 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 
 	"github.com/CRACKRAMMER/Citadel/internal/crypto"
 )
+
+var dockerBridgeNameRe = regexp.MustCompile(`^br-[0-9a-f]{12}$`)
 
 // Branding defines public white-label identity fields exposed to the UI and downstream apps.
 type Branding struct {
@@ -46,6 +50,7 @@ type Config struct {
 	WebAuthnOrigins  []string
 	CORSExtraOrigins []string
 	TrustedIPHeader  string
+	TrustedProxies   []netip.Prefix
 	DevMode          bool
 
 	// Branding / White-label (defaults to "Citadel" in open-source repo)
@@ -58,7 +63,8 @@ type Config struct {
 	BackgroundImageURL string
 
 	// Self-registration & email OTP verification
-	AllowRegistration       bool
+	AllowRegistration           bool
+	AllowStandaloneRegistration bool
 	MailProvider            string
 	MailFrom                string
 	MailBrandName           string
@@ -87,7 +93,19 @@ type Config struct {
 // When requireSecrets is true, production cryptographic secrets are validated strictly.
 func Load(requireSecrets bool) (*Config, error) {
 	devMode := getEnvBool("CITADEL_DEV_MODE", false)
-	publicURL := strings.TrimRight(getEnvOr("CITADEL_PUBLIC_URL", "http://localhost:8082"), "/")
+	rawPublicURL := strings.TrimSpace(os.Getenv("CITADEL_PUBLIC_URL"))
+	publicURL := strings.TrimRight(rawPublicURL, "/")
+	if publicURL == "" {
+		if requireSecrets && !devMode {
+			return nil, fmt.Errorf("CITADEL_PUBLIC_URL is required in production (must use https://)")
+		}
+		publicURL = "http://localhost:8082"
+	} else if requireSecrets && !devMode {
+		pu, err := url.Parse(publicURL)
+		if err != nil || !strings.EqualFold(pu.Scheme, "https") || pu.Host == "" {
+			return nil, fmt.Errorf("CITADEL_PUBLIC_URL must be a valid https:// URL in production")
+		}
+	}
 	internalURL := strings.TrimRight(getEnvOr("CITADEL_INTERNAL_URL", "http://127.0.0.1:8082"), "/")
 	listenAddr := getEnvOr("CITADEL_LISTEN_ADDR", "127.0.0.1:8082")
 
@@ -121,20 +139,24 @@ func Load(requireSecrets bool) (*Config, error) {
 	rawSess := strings.TrimSpace(os.Getenv("SESSION_SECRET"))
 	var sessKey []byte
 	if rawSess != "" {
+		if requireSecrets && !devMode && len(rawSess) < 32 {
+			return nil, fmt.Errorf("SESSION_SECRET must be at least 32 characters in production")
+		}
 		sum := sha256.Sum256([]byte(rawSess))
 		sessKey = sum[:]
 	} else {
-		sessKey = append([]byte(nil), masterKey[:]...)
+		derivedSess := crypto.DeriveSubkey(masterKey[:], "session-secret")
+		sessKey = derivedSess[:]
 	}
 
 	internalSecret := strings.TrimSpace(os.Getenv("CITADEL_INTERNAL_SECRET"))
 	headerHMACSecret := strings.TrimSpace(os.Getenv("CITADEL_HEADER_HMAC_SECRET"))
 	if requireSecrets && !devMode {
-		if internalSecret == "" {
-			return nil, fmt.Errorf("CITADEL_INTERNAL_SECRET is required")
+		if len(internalSecret) < 32 {
+			return nil, fmt.Errorf("CITADEL_INTERNAL_SECRET is required and must be at least 32 characters")
 		}
-		if headerHMACSecret == "" {
-			return nil, fmt.Errorf("CITADEL_HEADER_HMAC_SECRET is required")
+		if len(headerHMACSecret) < 32 {
+			return nil, fmt.Errorf("CITADEL_HEADER_HMAC_SECRET is required and must be at least 32 characters")
 		}
 	}
 
@@ -201,6 +223,9 @@ func Load(requireSecrets bool) (*Config, error) {
 			mailProvider = "disabled"
 		}
 	}
+	if requireSecrets && !devMode && (mailProvider == "log" || mailProvider == "noop") {
+		return nil, fmt.Errorf("CITADEL_MAIL_PROVIDER=%q is not permitted in production (set CITADEL_DEV_MODE=true for local testing)", mailProvider)
+	}
 
 	brandName := sanitizeBrandText(getEnvOr("CITADEL_BRAND_NAME", "Citadel"), 40)
 	if brandName == "" {
@@ -224,33 +249,36 @@ func Load(requireSecrets bool) (*Config, error) {
 	if strings.ContainsAny(trustedIPHeader, " \t\r\n:") {
 		trustedIPHeader = ""
 	}
+	trustedProxies := parseTrustedProxies(os.Getenv("CITADEL_TRUSTED_PROXIES"))
 
 	return &Config{
-		DatabaseURL:             strings.TrimSpace(os.Getenv("DATABASE_URL")),
-		MasterKey:               masterKey,
-		HasMasterKey:            hasMasterKey,
-		SessionSecret:           sessKey,
-		InternalSecret:          internalSecret,
-		HeaderHMACSecret:        headerHMACSecret,
-		PublicURL:               publicURL,
-		InternalURL:             internalURL,
-		ListenAddr:              listenAddr,
-		ExtraListenAddrs:        extraAddrs,
-		AutoDockerBridge:        getEnvBool("CITADEL_AUTO_DOCKER_BRIDGE", true),
-		ManifestsDir:            strings.TrimSpace(os.Getenv("CITADEL_MANIFESTS_DIR")),
-		WebAuthnRPID:            rpID,
-		WebAuthnOrigins:         origins,
-		CORSExtraOrigins:        corsExtraOrigins,
-		TrustedIPHeader:         trustedIPHeader,
-		DevMode:                 devMode,
-		BrandName:               brandName,
-		BrandMark:               brandMark,
-		BrandLogoURL:            brandLogoURL,
-		BrandFaviconURL:         brandFaviconURL,
-		BrandSubtitle:           brandSubtitle,
-		DefaultBackground:       defaultBg,
-		BackgroundImageURL:      brandBgURL,
-		AllowRegistration:       getEnvBool("CITADEL_ALLOW_REGISTRATION", true),
+		DatabaseURL:                 strings.TrimSpace(os.Getenv("DATABASE_URL")),
+		MasterKey:                   masterKey,
+		HasMasterKey:                hasMasterKey,
+		SessionSecret:               sessKey,
+		InternalSecret:              internalSecret,
+		HeaderHMACSecret:            headerHMACSecret,
+		PublicURL:                   publicURL,
+		InternalURL:                 internalURL,
+		ListenAddr:                  listenAddr,
+		ExtraListenAddrs:            extraAddrs,
+		AutoDockerBridge:            getEnvBool("CITADEL_AUTO_DOCKER_BRIDGE", false),
+		ManifestsDir:                strings.TrimSpace(os.Getenv("CITADEL_MANIFESTS_DIR")),
+		WebAuthnRPID:                rpID,
+		WebAuthnOrigins:             origins,
+		CORSExtraOrigins:            corsExtraOrigins,
+		TrustedIPHeader:             trustedIPHeader,
+		TrustedProxies:              trustedProxies,
+		DevMode:                     devMode,
+		BrandName:                   brandName,
+		BrandMark:                   brandMark,
+		BrandLogoURL:                brandLogoURL,
+		BrandFaviconURL:             brandFaviconURL,
+		BrandSubtitle:               brandSubtitle,
+		DefaultBackground:           defaultBg,
+		BackgroundImageURL:          brandBgURL,
+		AllowRegistration:           getEnvBool("CITADEL_ALLOW_REGISTRATION", false),
+		AllowStandaloneRegistration: getEnvBool("CITADEL_ALLOW_STANDALONE_REGISTRATION", false),
 		MailProvider:            mailProvider,
 		MailFrom:                getEnvOr("CITADEL_MAIL_FROM", fmt.Sprintf("%s <noreply@example.com>", brandName)),
 		MailBrandName:           mailBrandName,
@@ -303,7 +331,7 @@ func (c *Config) ResolveListenAddrs() ([]string, error) {
 				if iface.Flags&net.FlagUp == 0 {
 					continue
 				}
-				if iface.Name != "docker0" && !strings.HasPrefix(iface.Name, "br-") {
+				if iface.Name != "docker0" && !dockerBridgeNameRe.MatchString(iface.Name) {
 					continue
 				}
 				ifAddrs, err := iface.Addrs()
@@ -316,7 +344,7 @@ func (c *Config) ResolveListenAddrs() ([]string, error) {
 						continue
 					}
 					ip4 := ipNet.IP.To4()
-					if ip4 == nil || ip4.IsLoopback() || ip4.IsUnspecified() {
+					if ip4 == nil || ip4.IsLoopback() || ip4.IsUnspecified() || !ip4.IsPrivate() {
 						continue
 					}
 					add(net.JoinHostPort(ip4.String(), port))
@@ -379,7 +407,7 @@ func (c *Config) PublicBranding() Branding {
 	baseURL := ""
 	bgImageURL := ""
 	defaultBg := "minimal"
-	allowReg := true
+	allowReg := false
 	if c != nil {
 		mark = sanitizeBrandText(c.BrandMark, 12)
 		logoURL = SanitizeBrandLogoURL(c.BrandLogoURL)
@@ -468,25 +496,88 @@ func NormalizeOrigin(raw string) string {
 	return strings.ToLower(u.Scheme + "://" + u.Host)
 }
 
-// SanitizeBrandLogoURL allows only http://, https://, or single-leading-slash relative paths.
+// IsTrustedProxy reports whether peerIP is allowed to supply forwarding headers.
+// When TrustedProxies is unset, only loopback addresses (127.0.0.1/32, ::1/128) are trusted.
+func (c *Config) IsTrustedProxy(peerIP net.IP) bool {
+	if peerIP == nil {
+		return false
+	}
+	addr, ok := netip.AddrFromSlice(peerIP)
+	if !ok {
+		return false
+	}
+	addr = addr.Unmap()
+	if c == nil || len(c.TrustedProxies) == 0 {
+		return addr.IsLoopback()
+	}
+	for _, p := range c.TrustedProxies {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+func parseTrustedProxies(raw string) []netip.Prefix {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return []netip.Prefix{
+			netip.MustParsePrefix("127.0.0.1/32"),
+			netip.MustParsePrefix("::1/128"),
+		}
+	}
+	var out []netip.Prefix
+	for _, item := range strings.Split(trimmed, ",") {
+		s := strings.TrimSpace(item)
+		if s == "" {
+			continue
+		}
+		if p, err := netip.ParsePrefix(s); err == nil {
+			out = append(out, p)
+			continue
+		}
+		if addr, err := netip.ParseAddr(s); err == nil {
+			addr = addr.Unmap()
+			bits := 128
+			if addr.Is4() {
+				bits = 32
+			}
+			out = append(out, netip.PrefixFrom(addr, bits))
+		}
+	}
+	if len(out) == 0 {
+		return []netip.Prefix{
+			netip.MustParsePrefix("127.0.0.1/32"),
+			netip.MustParsePrefix("::1/128"),
+		}
+	}
+	return out
+}
+
+// SanitizeBrandLogoURL allows only http://, https://, or single-leading-slash relative paths,
+// rejecting control characters, whitespace, backslashes, userinfo, and CSS/HTML breaking characters.
 func SanitizeBrandLogoURL(raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" || len(s) > 512 {
 		return ""
 	}
 	for _, r := range s {
-		if r < 0x20 || r == 0x7f {
+		if r <= 0x20 || r == 0x7f {
+			return ""
+		}
+		switch r {
+		case '\'', '"', '(', ')', '\\', '<', '>', ';':
 			return ""
 		}
 	}
 	if strings.HasPrefix(s, "/") {
-		if strings.HasPrefix(s, "//") || strings.HasPrefix(s, "/\\") {
+		if strings.HasPrefix(s, "//") {
 			return ""
 		}
 		return s
 	}
 	u, err := url.Parse(s)
-	if err != nil {
+	if err != nil || u.User != nil {
 		return ""
 	}
 	scheme := strings.ToLower(u.Scheme)

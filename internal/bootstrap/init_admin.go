@@ -50,8 +50,8 @@ func InitSuperAdmin(ctx context.Context, st store.Store, opts InitSuperAdminOpti
 		plainPassword = pwd
 		generated = pwd
 	}
-	if len(plainPassword) < 8 {
-		return nil, fmt.Errorf("password must be at least 8 characters")
+	if len(plainPassword) < 8 || len(plainPassword) > 128 {
+		return nil, fmt.Errorf("password must be 8 to 128 characters")
 	}
 	hash, err := crypto.HashPassword(plainPassword)
 	if err != nil {
@@ -100,8 +100,18 @@ func InitSuperAdmin(ctx context.Context, st store.Store, opts InitSuperAdminOpti
 		if err := st.UpdateUserPassword(ctx, existing.ID, hash); err != nil {
 			return nil, err
 		}
-		_ = st.DeleteSessionsByUser(ctx, existing.ID)
-		_ = st.RevokeOAuthTokensByUser(ctx, existing.ID, now)
+		if err := st.DeleteSessionsByUser(ctx, existing.ID); err != nil {
+			return nil, fmt.Errorf("revoke sessions: %w", err)
+		}
+		if err := st.RevokeOAuthTokensByUser(ctx, existing.ID, now); err != nil {
+			return nil, fmt.Errorf("revoke oauth tokens: %w", err)
+		}
+		if err := st.DeleteOAuthCodesByUser(ctx, existing.ID); err != nil {
+			return nil, fmt.Errorf("revoke oauth codes: %w", err)
+		}
+		if err := st.RevokePATsByUser(ctx, existing.ID, now); err != nil {
+			return nil, fmt.Errorf("revoke personal access tokens: %w", err)
+		}
 		refetched, err := st.GetUserByID(ctx, existing.ID)
 		if err != nil {
 			return nil, err

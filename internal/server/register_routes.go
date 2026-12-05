@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/mail"
 	"net/url"
+	"path"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -96,8 +97,8 @@ func (s *Server) resolveRegisterContext(ctx context.Context, clientID, rd string
 	safeRD := s.auth.SanitizeReturnURL(ctx, rd, false)
 	cid := strings.TrimSpace(clientID)
 
-	if cid == "" && strings.HasPrefix(safeRD, "/oauth/authorize") {
-		if parsed, err := url.Parse(safeRD); err == nil {
+	if cid == "" {
+		if parsed, err := url.Parse(safeRD); err == nil && path.Clean(parsed.Path) == "/oauth/authorize" {
 			cid = strings.TrimSpace(parsed.Query().Get("client_id"))
 		}
 	}
@@ -163,6 +164,13 @@ func (s *Server) resolveRegisterContext(ctx context.Context, clientID, rd string
 				App:          app,
 				SafeRedirect: safeRD,
 			}
+		}
+	} else if !s.cfg.AllowStandaloneRegistration {
+		return registerContext{
+			AllowGlobal:  true,
+			Allowed:      false,
+			Reason:       "请从已开放自助注册的应用入口发起注册，或联系管理员开通账号",
+			SafeRedirect: safeRD,
 		}
 	}
 
@@ -340,7 +348,7 @@ func (s *Server) handleAuthRegisterSendCode(w http.ResponseWriter, r *http.Reque
 	}
 
 	ipHash := s.auth.ClientIPHash(r)
-	if !s.auth.AllowRate("reg_send_ip", ipHash, 12, 10*time.Minute) || !s.auth.AllowRate("reg_send_email", email, 6, 10*time.Minute) {
+	if !s.auth.AllowRate("reg_send_ip", ipHash, 12, 10*time.Minute) {
 		writeError(w, http.StatusTooManyRequests, "rate_limited", "请求验证码过于频繁，请稍后再试")
 		return
 	}
@@ -354,10 +362,18 @@ func (s *Server) handleAuthRegisterSendCode(w http.ResponseWriter, r *http.Reque
 	if !s.verifyTurnstileIfEnabled(w, r, req.TurnstileToken, "register_send_code") {
 		return
 	}
+	if s.mailer == nil || s.mailer.Provider() == "disabled" {
+		writeError(w, http.StatusServiceUnavailable, "mailer_not_configured", "系统邮件服务尚未配置完成，暂时无法发送验证码")
+		return
+	}
+	if !s.auth.AllowRate("reg_send_email", email, 6, 10*time.Minute) {
+		writeError(w, http.StatusTooManyRequests, "rate_limited", "请求验证码过于频繁，请稍后再试")
+		return
+	}
 
 	existing, err := s.store.GetUserByEmail(r.Context(), email)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "查询账号状态失败")
+		writeInternalError(w, "internal_error", "查询账号状态失败", err)
 		return
 	}
 	if existing != nil {
@@ -596,7 +612,7 @@ func (s *Server) handleInternalRegisterVerify(w http.ResponseWriter, r *http.Req
 		return
 	}
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "create_failed", err.Error())
+		writeInternalError(w, "create_failed", "创建用户失败，请稍后重试", err)
 		return
 	}
 
@@ -606,9 +622,9 @@ func (s *Server) handleInternalRegisterVerify(w http.ResponseWriter, r *http.Req
 
 	access := auth.EvaluateAppAccess(&created, app, nil)
 	if req.IssueOAuthToken && access.AllowLogin {
-		tokPayload, err := s.issueOAuthTokenPair(r.Context(), r, &created, app, access, []string{"openid", "profile", "email"})
+		tokPayload, err := s.issueOAuthTokenPair(r.Context(), r, &created, app, access, []string{"openid", "profile", "email"}, nil, nil)
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "token_failed", "user registered, but failed to issue OAuth token")
+			writeInternalError(w, "token_failed", "user registered, but failed to issue OAuth token", err)
 			return
 		}
 		tokPayload["registered"] = true
@@ -671,7 +687,7 @@ func (s *Server) handleAuthPasswordResetSendCode(w http.ResponseWriter, r *http.
 	}
 
 	ipHash := s.auth.ClientIPHash(r)
-	if !s.auth.AllowRate("pwd_reset_send_ip", ipHash, 10, 15*time.Minute) || !s.auth.AllowRate("pwd_reset_send_email", email, 5, 15*time.Minute) {
+	if !s.auth.AllowRate("pwd_reset_send_ip", ipHash, 10, 15*time.Minute) {
 		writeError(w, http.StatusTooManyRequests, "rate_limited", "操作过于频繁，请稍后再试")
 		return
 	}
@@ -685,9 +701,19 @@ func (s *Server) handleAuthPasswordResetSendCode(w http.ResponseWriter, r *http.
 	}
 
 	ttl, cooldown := s.otpTimings()
+	if !s.auth.AllowRate("pwd_reset_send_email", email, 5, 15*time.Minute) {
+		writeError(w, http.StatusTooManyRequests, "rate_limited", "操作过于频繁，请稍后再试")
+		return
+	}
+	// Uniform per-email cooldown applied BEFORE checking account eligibility to prevent enumeration.
+	if !s.auth.AllowRate("pwd_reset_cool_email", email, 1, cooldown) {
+		writeError(w, http.StatusTooManyRequests, "code_cooldown", "发送验证码过于频繁，请 60 秒后重试")
+		return
+	}
+
 	u, err := s.store.GetUserByEmail(r.Context(), email)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "查询账号状态失败")
+		writeInternalError(w, "internal_error", "查询账号状态失败", err)
 		return
 	}
 
@@ -753,7 +779,7 @@ func (s *Server) handleAuthPasswordResetConfirm(w http.ResponseWriter, r *http.R
 
 	u, err := s.store.GetUserByEmail(r.Context(), email)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "查询账号状态失败")
+		writeInternalError(w, "internal_error", "查询账号状态失败", err)
 		return
 	}
 	eligible, _ := s.isEligibleForEmailPasswordReset(r.Context(), u)
@@ -767,12 +793,15 @@ func (s *Server) handleAuthPasswordResetConfirm(w http.ResponseWriter, r *http.R
 		writeError(w, http.StatusBadRequest, "weak_password", err.Error())
 		return
 	}
-	if err := s.store.UpdateUserPassword(r.Context(), u.ID, pwHash); err != nil {
-		writeError(w, http.StatusInternalServerError, "update_failed", "更新密码失败")
+	if err := s.store.UpdateUserPasswordIfResetEligible(r.Context(), u.ID, pwHash); err != nil {
+		if errors.Is(err, store.ErrResetNotEligible) {
+			writeError(w, http.StatusForbidden, "reset_not_allowed", "该账号受高权限或双因素认证保护，请通过管理员 CLI 重置密码")
+			return
+		}
+		writeInternalError(w, "update_failed", "更新密码失败", err)
 		return
 	}
-	_ = s.store.DeleteSessionsByUser(r.Context(), u.ID)
-	_ = s.store.RevokeOAuthTokensByUser(r.Context(), u.ID, now)
+	s.revokeAllUserCredentials(r.Context(), u.ID, now)
 
 	s.recordAudit(r.Context(), r, u, "auth.password_reset_success", "", &u.ID, map[string]any{
 		"email": email,

@@ -88,6 +88,11 @@ func (m *MemoryStore) UpsertMigratedUser(_ context.Context, u User, forceUpdate 
 	if u.UpdatedAt.IsZero() {
 		u.UpdatedAt = now
 	}
+	for id, existing := range m.users {
+		if id != u.ID && strings.EqualFold(existing.Email, u.Email) {
+			return User{}, ErrConflict
+		}
+	}
 	if existing, ok := m.users[u.ID]; ok {
 		if !forceUpdate {
 			return existing, nil
@@ -112,9 +117,9 @@ func (m *MemoryStore) GetUserByID(_ context.Context, id uuid.UUID) (*User, error
 func (m *MemoryStore) GetUserByEmail(_ context.Context, email string) (*User, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	email = strings.TrimSpace(email)
+	email = strings.ToLower(strings.TrimSpace(email))
 	for _, u := range m.users {
-		if strings.EqualFold(u.Email, email) {
+		if strings.ToLower(u.Email) == email {
 			cp := u
 			return &cp, nil
 		}
@@ -128,6 +133,19 @@ func (m *MemoryStore) ListUsers(_ context.Context) ([]User, error) {
 	out := make([]User, 0, len(m.users))
 	for _, u := range m.users {
 		out = append(out, u)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
+	return out, nil
+}
+
+func (m *MemoryStore) ListSuperAdmins(_ context.Context) ([]User, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var out []User
+	for _, u := range m.users {
+		if u.GlobalRole == GlobalRoleSuperAdmin {
+			out = append(out, u)
+		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
 	return out, nil
@@ -173,6 +191,19 @@ func (m *MemoryStore) UpdateUserPassword(_ context.Context, id uuid.UUID, passwo
 	return nil
 }
 
+func (m *MemoryStore) UpdateUserPasswordIfResetEligible(_ context.Context, id uuid.UUID, passwordHash string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	u, ok := m.users[id]
+	if !ok || u.Disabled || u.GlobalRole != GlobalRoleUser {
+		return ErrResetNotEligible
+	}
+	u.PasswordHash = passwordHash
+	u.UpdatedAt = time.Now().UTC()
+	m.users[id] = u
+	return nil
+}
+
 func (m *MemoryStore) CreateSession(_ context.Context, s Session) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -207,6 +238,16 @@ func (m *MemoryStore) TouchSession(_ context.Context, id uuid.UUID, seenAt time.
 	defer m.mu.Unlock()
 	if s, ok := m.sessions[id]; ok {
 		s.LastSeenAt = seenAt.UTC()
+		m.sessions[id] = s
+	}
+	return nil
+}
+
+func (m *MemoryStore) MarkSessionMFAVerified(_ context.Context, id uuid.UUID) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if s, ok := m.sessions[id]; ok {
+		s.MFAVerified = true
 		m.sessions[id] = s
 	}
 	return nil
@@ -289,6 +330,58 @@ func (m *MemoryStore) UpsertTOTP(_ context.Context, rec TOTPRecord) error {
 	return nil
 }
 
+func (m *MemoryStore) UpsertPendingTOTP(_ context.Context, rec TOTPRecord) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if existing, ok := m.totp[rec.UserID]; ok && existing.Enabled {
+		return ErrTOTPAlreadyEnabled
+	}
+	cp := rec
+	cp.Enabled = false
+	cp.VerifiedAt = nil
+	cp.LastUsedStep = 0
+	cp.EncryptedSecret = append([]byte(nil), rec.EncryptedSecret...)
+	cp.RecoveryCodeHashes = append([]string(nil), rec.RecoveryCodeHashes...)
+	m.totp[rec.UserID] = cp
+	return nil
+}
+
+func (m *MemoryStore) AdvanceTOTPStep(_ context.Context, userID uuid.UUID, step int64) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rec, ok := m.totp[userID]
+	if !ok || !rec.Enabled || step <= rec.LastUsedStep {
+		return false, nil
+	}
+	rec.LastUsedStep = step
+	m.totp[userID] = rec
+	return true, nil
+}
+
+func (m *MemoryStore) ConsumeRecoveryCode(_ context.Context, userID uuid.UUID, codeHash string) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rec, ok := m.totp[userID]
+	if !ok || !rec.Enabled {
+		return false, nil
+	}
+	idx := -1
+	for i, h := range rec.RecoveryCodeHashes {
+		if subtle.ConstantTimeCompare([]byte(h), []byte(codeHash)) == 1 && idx == -1 {
+			idx = i
+		}
+	}
+	if idx < 0 {
+		return false, nil
+	}
+	remaining := make([]string, 0, len(rec.RecoveryCodeHashes)-1)
+	remaining = append(remaining, rec.RecoveryCodeHashes[:idx]...)
+	remaining = append(remaining, rec.RecoveryCodeHashes[idx+1:]...)
+	rec.RecoveryCodeHashes = remaining
+	m.totp[userID] = rec
+	return true, nil
+}
+
 func (m *MemoryStore) DeleteTOTP(_ context.Context, userID uuid.UUID) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -309,8 +402,24 @@ func (m *MemoryStore) ListEnabledTOTPUsers(_ context.Context) (map[uuid.UUID]boo
 }
 
 func (m *MemoryStore) CreatePasskey(_ context.Context, rec PasskeyRecord) error {
+	return m.CreatePasskeyWithLimit(context.Background(), rec, 0)
+}
+
+func (m *MemoryStore) CreatePasskeyWithLimit(_ context.Context, rec PasskeyRecord, maxPerUser int) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	userCount := 0
+	for _, existing := range m.passkeys {
+		if string(existing.CredentialID) == string(rec.CredentialID) {
+			return ErrConflict
+		}
+		if existing.UserID == rec.UserID {
+			userCount++
+		}
+	}
+	if maxPerUser > 0 && userCount >= maxPerUser {
+		return ErrLimitReached
+	}
 	if rec.ID == uuid.Nil {
 		rec.ID = uuid.New()
 	}
@@ -358,6 +467,21 @@ func (m *MemoryStore) UpdatePasskeySignCount(_ context.Context, credID []byte, s
 	t := usedAt.UTC()
 	for id, rec := range m.passkeys {
 		if string(rec.CredentialID) == string(credID) {
+			rec.SignCount = signCount
+			rec.LastUsedAt = &t
+			m.passkeys[id] = rec
+		}
+	}
+	return nil
+}
+
+func (m *MemoryStore) UpdatePasskeyAfterLogin(_ context.Context, credID, credJSON []byte, signCount uint32, usedAt time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	t := usedAt.UTC()
+	for id, rec := range m.passkeys {
+		if string(rec.CredentialID) == string(credID) {
+			rec.CredentialJSON = append([]byte(nil), credJSON...)
 			rec.SignCount = signCount
 			rec.LastUsedAt = &t
 			m.passkeys[id] = rec
@@ -608,6 +732,34 @@ func (m *MemoryStore) EnsureUserAppGrantIfAbsent(_ context.Context, grant UserAp
 	return nil
 }
 
+func (m *MemoryStore) RevokeAdminGrantsByUser(_ context.Context, userID uuid.UUID) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := time.Now().UTC()
+	for k, g := range m.grants {
+		if g.UserID != userID {
+			continue
+		}
+		hasAdminPerm := false
+		for _, p := range g.CustomPermissions {
+			if p == "admin:*" {
+				hasAdminPerm = true
+				break
+			}
+		}
+		if g.AllowAdmin || g.AppRole == "admin" || hasAdminPerm {
+			g.AllowAdmin = false
+			if g.AppRole == "admin" {
+				g.AppRole = "viewer"
+			}
+			g.CustomPermissions = []string{}
+			g.UpdatedAt = now
+			m.grants[k] = g
+		}
+	}
+	return nil
+}
+
 func (m *MemoryStore) CreateOAuthCode(_ context.Context, code OAuthCode) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -627,6 +779,17 @@ func (m *MemoryStore) ConsumeOAuthCode(_ context.Context, codeHash string, now t
 	m.oauthCodes[codeHash] = c
 	cp := c
 	return &cp, nil
+}
+
+func (m *MemoryStore) DeleteOAuthCodesByUser(_ context.Context, userID uuid.UUID) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for k, c := range m.oauthCodes {
+		if c.UserID == userID {
+			delete(m.oauthCodes, k)
+		}
+	}
+	return nil
 }
 
 func (m *MemoryStore) CreateOAuthToken(_ context.Context, tok OAuthToken) error {
@@ -678,10 +841,31 @@ func (m *MemoryStore) ConsumeOAuthRefreshToken(_ context.Context, refreshHash, a
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for id, t := range m.oauthTokens {
-		if t.RefreshTokenHash != refreshHash || t.AppID != appID || t.RevokedAt != nil {
+		if t.RefreshTokenHash != refreshHash || t.AppID != appID {
 			continue
 		}
-		if t.RefreshExpiresAt != nil && !t.RefreshExpiresAt.After(now) {
+		if t.RevokedAt != nil {
+			// Reuse detected: revoke entire family (or user+app active tokens).
+			for oid, ot := range m.oauthTokens {
+				if ot.RevokedAt != nil {
+					continue
+				}
+				if t.FamilyID != nil && ot.FamilyID != nil && *ot.FamilyID == *t.FamilyID {
+					r := now
+					ot.RevokedAt = &r
+					m.oauthTokens[oid] = ot
+				} else if t.FamilyID == nil && ot.UserID == t.UserID && ot.AppID == t.AppID {
+					r := now
+					ot.RevokedAt = &r
+					m.oauthTokens[oid] = ot
+				}
+			}
+			cp := t
+			cp.Scopes = append([]string(nil), t.Scopes...)
+			return &cp, ErrRefreshTokenReused
+		}
+		if (t.RefreshExpiresAt != nil && !t.RefreshExpiresAt.After(now)) ||
+			(t.FamilyExpiresAt != nil && !t.FamilyExpiresAt.After(now)) {
 			return nil, nil
 		}
 		r := now
@@ -725,6 +909,8 @@ func (m *MemoryStore) CleanupExpired(_ context.Context, now time.Time) error {
 	now = now.UTC()
 	cutoffDay := now.Add(-24 * time.Hour)
 	cutoffWeek := now.Add(-7 * 24 * time.Hour)
+	cutoffMonth := now.Add(-30 * 24 * time.Hour)
+	cutoffAudit := now.Add(-180 * 24 * time.Hour)
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -752,17 +938,46 @@ func (m *MemoryStore) CleanupExpired(_ context.Context, now time.Time) error {
 		}
 	}
 	m.emailCodes = keptCodes
+	for id, pat := range m.pats {
+		if (pat.RevokedAt != nil && pat.RevokedAt.Before(cutoffMonth)) ||
+			(pat.ExpiresAt != nil && pat.ExpiresAt.Before(cutoffMonth)) {
+			delete(m.pats, id)
+		}
+	}
+	keptAudits := m.audits[:0]
+	for _, a := range m.audits {
+		if !a.CreatedAt.Before(cutoffAudit) {
+			keptAudits = append(keptAudits, a)
+		}
+	}
+	m.audits = keptAudits
 	return nil
 }
 
 func (m *MemoryStore) CreatePAT(_ context.Context, pat PersonalAccessToken) error {
+	return m.CreatePATWithLimit(context.Background(), pat, 0)
+}
+
+func (m *MemoryStore) CreatePATWithLimit(_ context.Context, pat PersonalAccessToken, maxActive int) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	now := time.Now().UTC()
+	if maxActive > 0 {
+		active := 0
+		for _, existing := range m.pats {
+			if existing.UserID == pat.UserID && existing.RevokedAt == nil && (existing.ExpiresAt == nil || existing.ExpiresAt.After(now)) {
+				active++
+			}
+		}
+		if active >= maxActive {
+			return ErrLimitReached
+		}
+	}
 	if pat.ID == uuid.Nil {
 		pat.ID = uuid.New()
 	}
 	if pat.CreatedAt.IsZero() {
-		pat.CreatedAt = time.Now().UTC()
+		pat.CreatedAt = now
 	}
 	cp := pat
 	cp.AllowedApps = append([]string(nil), pat.AllowedApps...)
@@ -819,9 +1034,24 @@ func (m *MemoryStore) RevokePAT(_ context.Context, id, userID uuid.UUID, revoked
 	if !ok || pat.UserID != userID {
 		return ErrNotFound
 	}
+	if pat.RevokedAt == nil {
+		r := revokedAt.UTC()
+		pat.RevokedAt = &r
+		m.pats[id] = pat
+	}
+	return nil
+}
+
+func (m *MemoryStore) RevokePATsByUser(_ context.Context, userID uuid.UUID, revokedAt time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	r := revokedAt.UTC()
-	pat.RevokedAt = &r
-	m.pats[id] = pat
+	for id, pat := range m.pats {
+		if pat.UserID == userID && pat.RevokedAt == nil {
+			pat.RevokedAt = &r
+			m.pats[id] = pat
+		}
+	}
 	return nil
 }
 
@@ -854,7 +1084,7 @@ func (m *MemoryStore) ListAuditLogs(_ context.Context, q AuditQuery) ([]AuditLog
 	}
 
 	var matched []AuditLog
-	search := strings.ToLower(strings.TrimSpace(q.Query))
+	search := strings.ToLower(truncateRunes(strings.TrimSpace(q.Query), 128))
 	for i := len(m.audits) - 1; i >= 0; i-- {
 		a := m.audits[i]
 		if q.Action != "" && a.Action != q.Action {

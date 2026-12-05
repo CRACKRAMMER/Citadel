@@ -39,16 +39,23 @@ function loadTurnstileScript(errMsg: string): Promise<TurnstileAPI> {
     const existing = document.querySelector<HTMLScriptElement>(
       'script[src*="challenges.cloudflare.com/turnstile/v0/api.js"]'
     );
-    const finish = () => {
+    const failAndReset = (node?: HTMLScriptElement | null) => {
+      window.__citadelTurnstileLoader = undefined;
+      if (node && node.parentNode) {
+        node.parentNode.removeChild(node);
+      }
+      reject(new Error(errMsg));
+    };
+    const finish = (node?: HTMLScriptElement | null) => {
       if (window.turnstile) {
         resolve(window.turnstile);
       } else {
-        reject(new Error("Turnstile script loaded without global API"));
+        failAndReset(node);
       }
     };
     if (existing) {
-      existing.addEventListener("load", finish, { once: true });
-      existing.addEventListener("error", () => reject(new Error(errMsg)), {
+      existing.addEventListener("load", () => finish(existing), { once: true });
+      existing.addEventListener("error", () => failAndReset(existing), {
         once: true
       });
       return;
@@ -58,11 +65,8 @@ function loadTurnstileScript(errMsg: string): Promise<TurnstileAPI> {
     script.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
     script.async = true;
     script.defer = true;
-    script.onload = finish;
-    script.onerror = () => {
-      window.__citadelTurnstileLoader = undefined;
-      reject(new Error(errMsg));
-    };
+    script.onload = () => finish(script);
+    script.onerror = () => failAndReset(script);
     document.head.appendChild(script);
   });
 

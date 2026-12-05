@@ -222,6 +222,9 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   }
 
   if (!res.ok) {
+    if (res.status === 401) {
+      clearCsrfToken();
+    }
     const code =
       (parsed && typeof parsed.error === "string" && parsed.error) || `http_${res.status}`;
     const message =
@@ -233,12 +236,16 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   return (parsed ?? {}) as T;
 }
 
+export const LOGOUT_BROADCAST_KEY = "citadel.logout_at";
+
 export const api = {
   async me(rd?: string): Promise<AuthMeResponse> {
     const query = rd ? `?rd=${encodeURIComponent(rd)}` : "";
     const data = await request<AuthMeResponse>(`/api/v1/auth/me${query}`);
-    if (data.csrf_token) {
+    if (data.authenticated && data.csrf_token) {
       setCsrfToken(data.csrf_token);
+    } else if (!data.authenticated) {
+      clearCsrfToken();
     }
     return data;
   },
@@ -265,13 +272,13 @@ export const api = {
     return data;
   },
 
-  passkeyLoginBegin(email?: string): Promise<{
+  passkeyLoginBegin(): Promise<{
     ceremony_id: string;
     options: { publicKey: Record<string, unknown> };
   }> {
     return request("/api/v1/auth/passkey/login/begin", {
       method: "POST",
-      body: JSON.stringify(email ? { email } : {})
+      body: JSON.stringify({})
     });
   },
 
@@ -291,8 +298,24 @@ export const api = {
   },
 
   async logout(): Promise<void> {
-    await request("/api/v1/auth/logout", { method: "POST", body: JSON.stringify({}) });
+    try {
+      await request("/api/v1/auth/logout", { method: "POST", body: JSON.stringify({}) });
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 403 && err.code === "csrf_failed") {
+        const refreshed = await this.me();
+        if (refreshed.authenticated) {
+          await request("/api/v1/auth/logout", { method: "POST", body: JSON.stringify({}) });
+        }
+      } else if (!(err instanceof ApiError && err.status === 401)) {
+        throw err;
+      }
+    }
     clearCsrfToken();
+    try {
+      localStorage.setItem(LOGOUT_BROADCAST_KEY, String(Date.now()));
+    } catch {
+      // ignore storage failure
+    }
   },
 
   launcher(): Promise<{ apps: LauncherApp[] }> {
@@ -462,14 +485,21 @@ export const api = {
     return request(`/api/v1/admin/audit-logs?${sp.toString()}`);
   },
 
-  securityChangePassword(currentPassword: string, newPassword: string): Promise<{ ok: boolean }> {
-    return request("/api/v1/security/password", {
+  async securityChangePassword(
+    currentPassword: string,
+    newPassword: string
+  ): Promise<{ ok: boolean; csrf_token?: string }> {
+    const data = await request<{ ok: boolean; csrf_token?: string }>("/api/v1/security/password", {
       method: "POST",
       body: JSON.stringify({ current_password: currentPassword, new_password: newPassword })
     });
+    if (data.csrf_token) {
+      setCsrfToken(data.csrf_token);
+    }
+    return data;
   },
 
-  securitySetupTOTP(): Promise<{
+  securitySetupTOTP(password: string): Promise<{
     secret: string;
     otpauth_url: string;
     qr_data_url: string;
@@ -477,7 +507,7 @@ export const api = {
   }> {
     return request("/api/v1/security/totp/setup", {
       method: "POST",
-      body: JSON.stringify({})
+      body: JSON.stringify({ password })
     });
   },
 
@@ -489,8 +519,8 @@ export const api = {
   },
 
   securityRegenerateRecoveryCodes(payload: {
-    password?: string;
-    code?: string;
+    password: string;
+    code: string;
   }): Promise<{ recovery_codes: string[] }> {
     return request("/api/v1/security/totp/recovery-codes", {
       method: "POST",
@@ -498,7 +528,7 @@ export const api = {
     });
   },
 
-  securityDisableTOTP(payload: { password?: string; code?: string }): Promise<{ ok: boolean }> {
+  securityDisableTOTP(payload: { password: string; code: string }): Promise<{ ok: boolean }> {
     return request("/api/v1/security/totp/disable", {
       method: "POST",
       body: JSON.stringify(payload)
@@ -509,13 +539,16 @@ export const api = {
     return request("/api/v1/security/passkeys");
   },
 
-  securityRegisterPasskeyBegin(label: string): Promise<{
+  securityRegisterPasskeyBegin(
+    label: string,
+    password: string
+  ): Promise<{
     ceremony_id: string;
     options: { publicKey: Record<string, unknown> };
   }> {
     return request("/api/v1/security/passkeys/register/begin", {
       method: "POST",
-      body: JSON.stringify({ label })
+      body: JSON.stringify({ label, password })
     });
   },
 
@@ -529,9 +562,10 @@ export const api = {
     });
   },
 
-  securityDeletePasskey(id: string): Promise<{ ok: boolean }> {
+  securityDeletePasskey(id: string, password: string): Promise<{ ok: boolean }> {
     return request(`/api/v1/security/passkeys/${encodeURIComponent(id)}`, {
-      method: "DELETE"
+      method: "DELETE",
+      body: JSON.stringify({ password })
     });
   },
 
@@ -561,6 +595,7 @@ export const api = {
     allowed_apps: string[];
     scopes: string[];
     expires_in_days?: number;
+    password: string;
   }): Promise<{ pat: PATSummary; plain_token: string }> {
     return request("/api/v1/security/pats", {
       method: "POST",
