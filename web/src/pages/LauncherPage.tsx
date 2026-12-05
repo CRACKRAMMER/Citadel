@@ -1,0 +1,281 @@
+import { useEffect, useState } from "react";
+import {
+  Activity,
+  ArrowUpRight,
+  CheckCircle2,
+  ExternalLink,
+  KeyRound,
+  Lock,
+  RefreshCw,
+  ShieldAlert,
+  ShieldCheck
+} from "lucide-react";
+import { api, type AuthMeResponse, type LauncherApp } from "../lib/api";
+import { useBranding } from "../lib/branding";
+import { useI18n } from "../lib/i18n";
+
+interface LauncherPageProps {
+  me: AuthMeResponse;
+  onNavigate: (path: string) => void;
+}
+
+export function LauncherPage({ me, onNavigate }: LauncherPageProps) {
+  const branding = useBranding();
+  const { t, localizeError } = useI18n();
+  const [apps, setApps] = useState<LauncherApp[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  const loadApps = async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await api.launcher();
+      setApps(res.apps ?? []);
+    } catch (err) {
+      setError(localizeError(err, "launcher.loadError"));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void loadApps();
+  }, []);
+
+  const healthMeta = (status: LauncherApp["health_status"]) => {
+    if (status === "healthy") {
+      return {
+        label: t("launcher.health.healthy"),
+        dotColor: "var(--success)",
+        bg: "var(--success-soft)",
+        text: "var(--success)"
+      };
+    }
+    if (status === "unhealthy") {
+      return {
+        label: t("launcher.health.unhealthy"),
+        dotColor: "var(--danger)",
+        bg: "var(--danger-soft)",
+        text: "var(--danger)"
+      };
+    }
+    return {
+      label: t("launcher.health.unknown"),
+      dotColor: "var(--warning)",
+      bg: "var(--warning-soft)",
+      text: "var(--warning)"
+    };
+  };
+
+  const hasLegacySource = me.user?.legacy_source === "inkbranch";
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-semibold tracking-tight">{t("launcher.title")}</h1>
+          <p className="mt-1 text-sm" style={{ color: "var(--text-secondary)" }}>
+            {t("launcher.subtitle", { brand: branding.name })}
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => void loadApps()}
+          disabled={loading}
+          className="citadel-btn-secondary"
+        >
+          <RefreshCw className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} />
+          <span>{t("launcher.refresh")}</span>
+        </button>
+      </div>
+
+      {/* Security posture reminder */}
+      {(!me.totp_enabled || (me.passkey_count ?? 0) === 0) && (
+        <div
+          className="surface-card flex flex-wrap items-center justify-between gap-4 p-4"
+          style={{
+            backgroundColor: "var(--warning-soft)",
+            borderColor: "color-mix(in srgb, var(--warning) 35%, transparent)"
+          }}
+        >
+          <div className="flex items-start gap-3">
+            <ShieldAlert className="mt-0.5 h-5 w-5 shrink-0" style={{ color: "var(--warning)" }} />
+            <div className="text-sm">
+              <div className="font-medium">{t("launcher.mfaReminderTitle")}</div>
+              <p className="mt-0.5 text-xs" style={{ color: "var(--text-secondary)" }}>
+                {!me.totp_enabled && `${t("launcher.mfaNoTotp")} `}
+                {(me.passkey_count ?? 0) === 0 &&
+                  (hasLegacySource
+                    ? t("launcher.mfaLegacyPasskey", { brand: branding.name })
+                    : t("launcher.mfaNoPasskey"))}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigate("/security")}
+            className="citadel-btn-secondary text-xs"
+          >
+            <KeyRound className="h-3.5 w-3.5" />
+            <span>{t("launcher.goSecurity")}</span>
+          </button>
+        </div>
+      )}
+
+      {error && (
+        <div
+          className="surface-card p-4 text-sm"
+          style={{ backgroundColor: "var(--danger-soft)", color: "var(--danger)" }}
+        >
+          {error}
+        </div>
+      )}
+
+      {loading ? (
+        <div className="grid gap-4 md:grid-cols-2">
+          {[1, 2].map((i) => (
+            <div key={i} className="surface-card h-52 animate-pulse p-5" />
+          ))}
+        </div>
+      ) : (
+        <div className="grid gap-5 md:grid-cols-2">
+          {apps.map((app) => {
+            const hm = healthMeta(app.health_status);
+            return (
+              <section key={app.app_id} className="surface-card flex flex-col justify-between p-5">
+                <div className="space-y-4">
+                  <div className="flex items-start justify-between gap-3">
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <h2 className="text-lg font-semibold">{app.name}</h2>
+                        <span
+                          className="rounded px-1.5 py-0.5 font-mono text-xs"
+                          style={{
+                            backgroundColor: "var(--bg-surface-muted)",
+                            color: "var(--text-secondary)"
+                          }}
+                        >
+                          {app.app_id}
+                        </span>
+                      </div>
+                      <p className="mt-1 text-sm" style={{ color: "var(--text-secondary)" }}>
+                        {app.description}
+                      </p>
+                    </div>
+                    <span
+                      className="inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium"
+                      style={{ backgroundColor: hm.bg, color: hm.text }}
+                    >
+                      <span
+                        className="h-2 w-2 rounded-full"
+                        style={{ backgroundColor: hm.dotColor }}
+                      />
+                      <span>{hm.label}</span>
+                    </span>
+                  </div>
+
+                  <div className="surface-muted space-y-2 p-3 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span style={{ color: "var(--text-secondary)" }}>
+                        {t("launcher.currentRole")}
+                      </span>
+                      <span className="font-mono font-medium">
+                        {app.allow_login ? app.app_role || "user" : t("launcher.unauthorized")}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span style={{ color: "var(--text-secondary)" }}>
+                        {t("launcher.loginPolicy")}
+                      </span>
+                      <span className="font-mono">{app.login_policy}</span>
+                    </div>
+                    {app.permissions && app.permissions.length > 0 && (
+                      <div className="flex flex-wrap gap-1.5 pt-1">
+                        {app.permissions.map((perm) => (
+                          <span
+                            key={perm}
+                            className="rounded px-1.5 py-0.5 font-mono text-[11px]"
+                            style={{
+                              backgroundColor: "var(--accent-soft)",
+                              color: "var(--accent-text)"
+                            }}
+                          >
+                            {perm}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                <div
+                  className="mt-5 flex flex-wrap items-center gap-2.5 pt-4"
+                  style={{ borderTop: "1px solid var(--border-subtle)" }}
+                >
+                  {app.allow_admin && app.admin_path ? (
+                    <a href={app.admin_path} className="citadel-btn-primary text-xs">
+                      <ShieldCheck className="h-3.5 w-3.5" />
+                      <span>{t("launcher.enterAdmin")}</span>
+                      <ArrowUpRight className="h-3.5 w-3.5" />
+                    </a>
+                  ) : app.allow_login && !app.admin_path ? (
+                    <a
+                      href={app.public_url}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="citadel-btn-primary text-xs"
+                    >
+                      <CheckCircle2 className="h-3.5 w-3.5" />
+                      <span>{t("launcher.openApp")}</span>
+                      <ExternalLink className="h-3.5 w-3.5" />
+                    </a>
+                  ) : (
+                    <span
+                      className="inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium"
+                      style={{
+                        backgroundColor: "var(--bg-surface-muted)",
+                        color: "var(--text-secondary)"
+                      }}
+                    >
+                      <Lock className="h-3.5 w-3.5" />
+                      <span>{t("launcher.noAdminAccess")}</span>
+                    </span>
+                  )}
+
+                  {app.public_url && (
+                    <a
+                      href={app.public_url}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="citadel-btn-secondary text-xs"
+                    >
+                      <span>{t("launcher.visitPublic")}</span>
+                      <ExternalLink className="h-3.5 w-3.5" />
+                    </a>
+                  )}
+                </div>
+              </section>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Quick summary footer */}
+      <div className="surface-card flex flex-wrap items-center justify-between gap-4 p-4 text-xs">
+        <div className="flex items-center gap-2" style={{ color: "var(--text-secondary)" }}>
+          <Activity className="h-4 w-4 shrink-0" />
+          <span>{t("launcher.footerInfo", { brand: branding.name })}</span>
+        </div>
+        <button
+          type="button"
+          onClick={() => onNavigate("/security")}
+          className="font-medium underline-offset-4 hover:underline"
+          style={{ color: "var(--accent-text)" }}
+        >
+          {t("launcher.manageSecurity")}
+        </button>
+      </div>
+    </div>
+  );
+}

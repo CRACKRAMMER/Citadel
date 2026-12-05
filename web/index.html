@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN" data-citadel-bg="minimal">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#f4f6f9" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <title>Citadel · 统一身份与权限中心</title>
+    <script>
+      (() => {
+        try {
+          const saved = localStorage.getItem("color-scheme");
+          const meta = document.querySelector('meta[name="color-scheme"]');
+          const scheme = saved === "light" || saved === "dark" ? saved : "light dark";
+          if (meta) meta.setAttribute("content", scheme);
+          const isDark =
+            scheme === "dark" ||
+            (scheme === "light dark" &&
+              window.matchMedia &&
+              window.matchMedia("(prefers-color-scheme: dark)").matches);
+          const tc = document.querySelector('meta[name="theme-color"]');
+          if (tc) tc.setAttribute("content", isDark ? "#0b0f17" : "#f4f6f9");
+
+          const savedLang = localStorage.getItem("citadel-lang");
+          let lang = savedLang === "zh" || savedLang === "en" ? savedLang : "";
+          if (!lang) {
+            const langs = navigator.languages && navigator.languages.length ? navigator.languages : [navigator.language || "zh-CN"];
+            lang = langs.some((l) => String(l).toLowerCase().startsWith("zh")) ? "zh" : "en";
+          }
+          document.documentElement.lang = lang === "en" ? "en" : "zh-CN";
+
+          const savedBg = localStorage.getItem("citadel-bg");
+          if (
+            savedBg === "minimal" ||
+            savedBg === "orbital" ||
+            savedBg === "aurora" ||
+            savedBg === "dotgrid" ||
+            savedBg === "mesh" ||
+            savedBg === "custom"
+          ) {
+            document.documentElement.dataset.citadelBg = savedBg;
+          }
+        } catch {
+          // Ignore storage access errors in restricted contexts.
+        }
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

@@ -1,0 +1,25 @@
+# Local multi-agent bus & prompts (excluded per user requirement)
+/agent-hub/
+/prompts/
+
+# Build outputs
+/bin/
+/build/
+/dist/
+/citadeld
+citadeld-*
+
+# Frontend dependencies & build output (keep .gitkeep for go:embed)
+/web/node_modules/
+/web/dist/*
+!/web/dist/.gitkeep
+*.tsbuildinfo
+
+# Secrets & local env
+.env
+.env.*
+*.env
+!/deploy/*.env.example
+
+resend.key
+*.key

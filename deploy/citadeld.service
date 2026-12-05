@@ -1,0 +1,26 @@
+[Unit]
+Description=Citadel Unified Identity & Access Daemon
+Documentation=https://github.com/CRACKRAMMER/Citadel
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=citadel
+Group=citadel
+WorkingDirectory=/opt/citadel
+EnvironmentFile=/etc/citadel/citadel-internal.env
+EnvironmentFile=/etc/citadel/citadel.env
+Environment=GOMEMLIMIT=96MiB
+ExecStart=/opt/citadel/bin/citadeld serve
+Restart=on-failure
+RestartSec=3s
+LimitNOFILE=16384
+MemoryMax=128M
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target
