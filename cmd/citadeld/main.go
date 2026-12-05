@@ -240,6 +240,36 @@ func runServe(_ []string) error {
 		}(ln)
 	}
 
+	bgCtx, cancelBg := context.WithCancel(context.Background())
+	defer cancelBg()
+	go func() {
+		runOnce := func() {
+			cleanCtx, cancelClean := context.WithTimeout(bgCtx, 15*time.Second)
+			defer cancelClean()
+			if err := pgStore.CleanupExpired(cleanCtx, time.Now().UTC()); err != nil && !errors.Is(err, context.Canceled) {
+				log.Printf("citadeld cleanup warning: %v", err)
+			}
+		}
+		timer := time.NewTimer(1 * time.Minute)
+		defer timer.Stop()
+		select {
+		case <-bgCtx.Done():
+			return
+		case <-timer.C:
+			runOnce()
+		}
+		ticker := time.NewTicker(1 * time.Hour)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-bgCtx.Done():
+				return
+			case <-ticker.C:
+				runOnce()
+			}
+		}
+	}()
+
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 
@@ -247,8 +277,10 @@ func runServe(_ []string) error {
 	case sig := <-sigCh:
 		log.Printf("citadeld received signal %s, shutting down gracefully", sig)
 	case serveErr := <-errCh:
+		cancelBg()
 		return serveErr
 	}
+	cancelBg()
 
 	shutCtx, cancelShut := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancelShut()

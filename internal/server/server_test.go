@@ -1828,3 +1828,218 @@ func TestSecurityHardeningRegressions(t *testing.T) {
 		t.Fatalf("register with javascript: public_url must return 400, got %d", recBadApp.Code)
 	}
 }
+
+func TestSecurityHardeningBatch2(t *testing.T) {
+	st := store.NewMemoryStore()
+	seedTestApps(t, st)
+	cfg := &config.Config{
+		MasterKey:         [32]byte{9, 8, 7, 6},
+		SessionSecret:     []byte("batch2-session-secret-key-012345"),
+		InternalSecret:    "batch2-internal-secret",
+		HeaderHMACSecret:  "batch2-hmac-secret",
+		PublicURL:         "https://admin.example.com",
+		WebAuthnRPID:      "example.com",
+		WebAuthnOrigins:   []string{"https://admin.example.com"},
+		AllowRegistration: false,
+	}
+	authSvc := auth.NewService(cfg, st)
+	mockTS := &turnstile.MockVerifier{}
+	fakeFS := fstest.MapFS{
+		"dist/index.html": {Data: []byte("<!doctype html><html><head><title>Citadel · 统一身份与权限中心</title><script>console.log('boot');</script></head><body></body></html>")},
+	}
+	srv := New(cfg, st, authSvc, fakeFS, WithTurnstile(mockTS))
+
+	// 1. Branding exposes allow_registration=false & CSP/HSTS headers are present without script unsafe-inline
+	recBrand := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recBrand, httptest.NewRequest(http.MethodGet, "/api/v1/public/branding", nil))
+	if recBrand.Code != http.StatusOK {
+		t.Fatalf("branding status=%d", recBrand.Code)
+	}
+	var brand config.Branding
+	if err := json.Unmarshal(recBrand.Body.Bytes(), &brand); err != nil {
+		t.Fatalf("decode branding: %v", err)
+	}
+	if brand.AllowRegistration {
+		t.Fatalf("expected allow_registration=false in public branding")
+	}
+	csp := recBrand.Header().Get("Content-Security-Policy")
+	if !strings.Contains(csp, "frame-ancestors 'none'") || !strings.Contains(csp, "'sha256-") || strings.Contains(strings.Split(csp, "style-src")[0], "'unsafe-inline'") {
+		t.Fatalf("unexpected CSP header: %q", csp)
+	}
+	if hsts := recBrand.Header().Get("Strict-Transport-Security"); !strings.Contains(hsts, "max-age=") {
+		t.Fatalf("expected HSTS header on https config, got %q", hsts)
+	}
+
+	// 2. Register send-code fails closed with 403 before invoking Turnstile when disabled
+	recReg := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recReg, httptest.NewRequest(http.MethodPost, "/api/v1/auth/register/send-code", strings.NewReader(`{"email":"new@example.com"}`)))
+	if recReg.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when registration disabled, got %d %s", recReg.Code, recReg.Body.String())
+	}
+	if len(mockTS.Calls) != 0 {
+		t.Fatalf("turnstile should not be called when registration is disabled, got %d calls", len(mockTS.Calls))
+	}
+
+	// 3. Create super_admin, admin1, admin2, normal user
+	pwHash, _ := crypto.HashPassword("ValidPass!234")
+	superU, _ := st.CreateUser(context.Background(), store.User{Email: "super@example.com", Name: "Super", PasswordHash: pwHash, GlobalRole: store.GlobalRoleSuperAdmin})
+	admin1, _ := st.CreateUser(context.Background(), store.User{Email: "admin1@example.com", Name: "Admin1", PasswordHash: pwHash, GlobalRole: store.GlobalRoleAdmin})
+	admin2, _ := st.CreateUser(context.Background(), store.User{Email: "admin2@example.com", Name: "Admin2", PasswordHash: pwHash, GlobalRole: store.GlobalRoleAdmin})
+	normalU, _ := st.CreateUser(context.Background(), store.User{Email: "user@example.com", Name: "Normal", PasswordHash: pwHash, GlobalRole: store.GlobalRoleUser})
+
+	loginUser := func(email string) (*http.Cookie, string) {
+		r := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{"email":"`+email+`","password":"ValidPass!234"}`))
+		r.RemoteAddr = "203.0.113.55:1234"
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, r)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("login %s failed: %d %s", email, rec.Code, rec.Body.String())
+		}
+		var out map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return rec.Result().Cookies()[0], out["csrf_token"].(string)
+	}
+
+	// 4. GET /api/v1/launcher redacts internal app fields for normal users
+	userCookie, _ := loginUser(normalU.Email)
+	reqLaunch := httptest.NewRequest(http.MethodGet, "/api/v1/launcher", nil)
+	reqLaunch.AddCookie(userCookie)
+	recLaunch := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recLaunch, reqLaunch)
+	if recLaunch.Code != http.StatusOK {
+		t.Fatalf("launcher failed: %d", recLaunch.Code)
+	}
+	launchBody := recLaunch.Body.String()
+	for _, forbiddenField := range []string{"upstream_url", "health_url", "oauth_redirect_uris", "defined_roles", "/play/"} {
+		if strings.Contains(launchBody, forbiddenField) {
+			t.Fatalf("launcher leaked internal field %q to non-admin user: %s", forbiddenField, launchBody)
+		}
+	}
+
+	// 5. Regular admin cannot create admin, modify/reset another admin, or touch super_admin grants
+	admin1Cookie, admin1CSRF := loginUser(admin1.Email)
+	reqCreateAdmin := httptest.NewRequest(http.MethodPost, "/api/v1/admin/users", strings.NewReader(`{"email":"newadm@example.com","name":"NewAdm","password":"ValidPass!234","global_role":"admin"}`))
+	reqCreateAdmin.AddCookie(admin1Cookie)
+	reqCreateAdmin.Header.Set("X-CSRF-Token", admin1CSRF)
+	recCreateAdmin := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recCreateAdmin, reqCreateAdmin)
+	if recCreateAdmin.Code != http.StatusForbidden {
+		t.Fatalf("regular admin creating admin must get 403, got %d", recCreateAdmin.Code)
+	}
+
+	reqResetPeer := httptest.NewRequest(http.MethodPost, "/api/v1/admin/users/"+admin2.ID.String()+"/reset-password", strings.NewReader(`{}`))
+	reqResetPeer.AddCookie(admin1Cookie)
+	reqResetPeer.Header.Set("X-CSRF-Token", admin1CSRF)
+	recResetPeer := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recResetPeer, reqResetPeer)
+	if recResetPeer.Code != http.StatusForbidden {
+		t.Fatalf("regular admin resetting peer admin must get 403, got %d", recResetPeer.Code)
+	}
+
+	reqGrantSuper := httptest.NewRequest(http.MethodPut, "/api/v1/admin/users/"+superU.ID.String()+"/grants/inkplay", strings.NewReader(`{"allow_login":false,"allow_admin":false,"app_role":"viewer"}`))
+	reqGrantSuper.AddCookie(admin1Cookie)
+	reqGrantSuper.Header.Set("X-CSRF-Token", admin1CSRF)
+	recGrantSuper := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recGrantSuper, reqGrantSuper)
+	if recGrantSuper.Code != http.StatusForbidden {
+		t.Fatalf("regular admin modifying super_admin grant must get 403, got %d", recGrantSuper.Code)
+	}
+
+	reqBadPerm := httptest.NewRequest(http.MethodPut, "/api/v1/admin/users/"+normalU.ID.String()+"/grants/inkplay", strings.NewReader(`{"allow_login":true,"allow_admin":false,"app_role":"viewer","custom_permissions":["bad,comma"]}`))
+	reqBadPerm.AddCookie(admin1Cookie)
+	reqBadPerm.Header.Set("X-CSRF-Token", admin1CSRF)
+	recBadPerm := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recBadPerm, reqBadPerm)
+	if recBadPerm.Code != http.StatusBadRequest {
+		t.Fatalf("grant with comma in custom_permissions must return 400, got %d", recBadPerm.Code)
+	}
+
+	// 6. Atomic OAuth refresh token rotation + userinfo respects allow_login + oversized scope rejected
+	now := time.Now().UTC()
+	refExp := now.Add(24 * time.Hour)
+	_ = st.CreateOAuthToken(context.Background(), store.OAuthToken{
+		ID:               uuid.New(),
+		UserID:           normalU.ID,
+		AppID:            "inkplay",
+		AccessTokenHash:  crypto.HashToken("cit_at_atomic_test"),
+		RefreshTokenHash: crypto.HashToken("cit_rt_atomic_test"),
+		Scopes:           []string{"profile"},
+		ExpiresAt:        now.Add(time.Hour),
+		RefreshExpiresAt: &refExp,
+	})
+	refBody := `{"grant_type":"refresh_token","client_id":"cit_app_inkplay","refresh_token":"cit_rt_atomic_test"}`
+	recRef1 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recRef1, httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(refBody)))
+	if recRef1.Code != http.StatusOK {
+		t.Fatalf("first refresh failed: %d %s", recRef1.Code, recRef1.Body.String())
+	}
+	recRef2 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recRef2, httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(refBody)))
+	if recRef2.Code != http.StatusBadRequest {
+		t.Fatalf("replayed refresh token must fail 400, got %d", recRef2.Code)
+	}
+
+	// Disable login_policy on inkplay -> userinfo must return 403
+	var refreshed map[string]any
+	_ = json.Unmarshal(recRef1.Body.Bytes(), &refreshed)
+	newAT := refreshed["access_token"].(string)
+	_, _ = st.UpdateAppPolicies(context.Background(), "inkplay", store.LoginPolicyDisabled, "")
+	reqUI := httptest.NewRequest(http.MethodGet, "/api/v1/oauth/userinfo", nil)
+	reqUI.Header.Set("Authorization", "Bearer "+newAT)
+	recUI := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recUI, reqUI)
+	if recUI.Code != http.StatusForbidden {
+		t.Fatalf("userinfo with disabled login_policy must return 403, got %d %s", recUI.Code, recUI.Body.String())
+	}
+	_, _ = st.UpdateAppPolicies(context.Background(), "inkplay", store.LoginPolicyOpen, "")
+
+	// Oversized OAuth scope rejected
+	reqBigScope := httptest.NewRequest(http.MethodGet, "/oauth/authorize?response_type=code&client_id=cit_app_inkplay&redirect_uri="+url.QueryEscape("https://play.example.com/auth/callback")+"&code_challenge=abc123&code_challenge_method=S256&scope="+strings.Repeat("a", 300), nil)
+	reqBigScope.AddCookie(userCookie)
+	recBigScope := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recBigScope, reqBigScope)
+	if recBigScope.Code != http.StatusBadRequest {
+		t.Fatalf("oversized scope must return 400, got %d", recBigScope.Code)
+	}
+
+	// 7. TOTP replay protection & Argon2id parameter bounds + CleanupExpired
+	secret, _, _, _, err := authSvc.SetupTOTP(context.Background(), &normalU)
+	if err != nil {
+		t.Fatalf("setup totp: %v", err)
+	}
+	code, err := totp.GenerateCode(secret, time.Now().UTC())
+	if err != nil {
+		t.Fatalf("gen totp: %v", err)
+	}
+	if err := authSvc.EnableTOTP(context.Background(), normalU.ID, code); err != nil {
+		t.Fatalf("enable totp: %v", err)
+	}
+	// Replaying the exact same TOTP code in VerifyUserTOTPOrPassword within the same window must fail
+	if ok, _ := authSvc.VerifyUserTOTPOrPassword(context.Background(), &normalU, "", code); ok {
+		t.Fatalf("replayed TOTP code must be rejected within the same validity window")
+	}
+	if ok, err := crypto.VerifyPassword("ValidPass!234", "$argon2id$v=19$m=9999999,t=3,p=4$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"); ok || err == nil {
+		t.Fatalf("out-of-bounds Argon2id memory param must be rejected")
+	}
+	crypto.DummyVerifyPassword("nonexistent")
+
+	// Register rejects unsafe admin_path & javascript redirect URI
+	badPath := httptest.NewRequest(http.MethodPost, "/internal/v1/apps/register", strings.NewReader(`{"app_id":"badpath","name":"BadPath","admin_path":"//evil.com/","upstream_url":"http://127.0.0.1:9999"}`))
+	badPath.Header.Set("Authorization", "Bearer "+cfg.InternalSecret)
+	recBadPath := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recBadPath, badPath)
+	if recBadPath.Code != http.StatusBadRequest {
+		t.Fatalf("register with //evil admin_path must return 400, got %d", recBadPath.Code)
+	}
+	badRedir := httptest.NewRequest(http.MethodPost, "/internal/v1/apps/register", strings.NewReader(`{"app_id":"badredir","name":"BadRedir","upstream_url":"http://127.0.0.1:9999","oauth_redirect_uris":["javascript:alert(1)"]}`))
+	badRedir.Header.Set("Authorization", "Bearer "+cfg.InternalSecret)
+	recBadRedir := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recBadRedir, badRedir)
+	if recBadRedir.Code != http.StatusBadRequest {
+		t.Fatalf("register with javascript: redirect_uri must return 400, got %d", recBadRedir.Code)
+	}
+
+	if err := st.CleanupExpired(context.Background(), time.Now().UTC().Add(48*time.Hour)); err != nil {
+		t.Fatalf("cleanup expired failed: %v", err)
+	}
+}

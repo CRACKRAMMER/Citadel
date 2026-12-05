@@ -32,12 +32,14 @@ export function UsersPage({ me }: UsersPageProps) {
   const [newPassword, setNewPassword] = useState("");
   const [newRole, setNewRole] = useState<User["global_role"]>("user");
   const [creating, setCreating] = useState(false);
+  const [createError, setCreateError] = useState<string | null>(null);
 
   // Reset password modal
   const [resetTarget, setResetTarget] = useState<AdminUser | null>(null);
   const [resetPasswordInput, setResetPasswordInput] = useState("");
   const [resetResultTemp, setResetResultTemp] = useState<string | null>(null);
   const [resetting, setResetting] = useState(false);
+  const [resetError, setResetError] = useState<string | null>(null);
   const [copiedTemp, setCopiedTemp] = useState(false);
 
   // App Grant Matrix modal
@@ -82,6 +84,7 @@ export function UsersPage({ me }: UsersPageProps) {
   const handleCreateUser = async (e: FormEvent) => {
     e.preventDefault();
     setCreating(true);
+    setCreateError(null);
     setError(null);
     try {
       await api.adminCreateUser({
@@ -91,6 +94,7 @@ export function UsersPage({ me }: UsersPageProps) {
         global_role: newRole
       });
       setCreateOpen(false);
+      setCreateError(null);
       setNewEmail("");
       setNewName("");
       setNewPassword("");
@@ -98,7 +102,7 @@ export function UsersPage({ me }: UsersPageProps) {
       setNotice(t("users.createdNotice"));
       await loadData();
     } catch (err) {
-      setError(localizeError(err, "users.errCreate", { brand: branding.name }));
+      setCreateError(localizeError(err, "users.errCreate", { brand: branding.name }));
     } finally {
       setCreating(false);
     }
@@ -136,6 +140,7 @@ export function UsersPage({ me }: UsersPageProps) {
     setResetTarget(user);
     setResetPasswordInput("");
     setResetResultTemp(null);
+    setResetError(null);
     setCopiedTemp(false);
   };
 
@@ -143,11 +148,12 @@ export function UsersPage({ me }: UsersPageProps) {
     e.preventDefault();
     if (!resetTarget) return;
     setResetting(true);
+    setResetError(null);
     setError(null);
     try {
       const res = await api.adminResetPassword(
         resetTarget.id,
-        resetPasswordInput.trim() || undefined
+        resetPasswordInput.trim() === "" ? undefined : resetPasswordInput
       );
       if (res.temporary_password) {
         setResetResultTemp(res.temporary_password);
@@ -156,7 +162,7 @@ export function UsersPage({ me }: UsersPageProps) {
         setNotice(t("users.pwResetNotice", { email: resetTarget.email }));
       }
     } catch (err) {
-      setError(localizeError(err, "users.errReset"));
+      setResetError(localizeError(err, "users.errReset"));
     } finally {
       setResetting(false);
     }
@@ -253,7 +259,10 @@ export function UsersPage({ me }: UsersPageProps) {
           </button>
           <button
             type="button"
-            onClick={() => setCreateOpen(true)}
+            onClick={() => {
+              setCreateError(null);
+              setCreateOpen(true);
+            }}
             className="citadel-btn-primary"
           >
             <UserPlus className="h-4 w-4" />
@@ -493,6 +502,15 @@ export function UsersPage({ me }: UsersPageProps) {
         subtitle={t("users.createDialogSubtitle")}
       >
         <form onSubmit={handleCreateUser} className="space-y-4">
+          {createError && (
+            <div
+              role="alert"
+              className="rounded-lg p-3 text-xs"
+              style={{ backgroundColor: "var(--danger-soft)", color: "var(--danger)" }}
+            >
+              {createError}
+            </div>
+          )}
           <div>
             <label htmlFor="create-email" className="mb-1 block text-xs font-medium">
               {t("users.fieldEmail")}
@@ -515,6 +533,7 @@ export function UsersPage({ me }: UsersPageProps) {
               id="create-name"
               type="text"
               required
+              maxLength={80}
               value={newName}
               onChange={(e) => setNewName(e.target.value)}
               placeholder={t("users.fieldNamePlaceholder")}
@@ -528,7 +547,8 @@ export function UsersPage({ me }: UsersPageProps) {
             <input
               id="create-password"
               type="password"
-              minLength={10}
+              minLength={8}
+              maxLength={128}
               required
               value={newPassword}
               onChange={(e) => setNewPassword(e.target.value)}
@@ -602,6 +622,15 @@ export function UsersPage({ me }: UsersPageProps) {
           </div>
         ) : (
           <form onSubmit={handleResetPasswordSubmit} className="space-y-4">
+            {resetError && (
+              <div
+                role="alert"
+                className="rounded-lg p-3 text-xs"
+                style={{ backgroundColor: "var(--danger-soft)", color: "var(--danger)" }}
+              >
+                {resetError}
+              </div>
+            )}
             <div>
               <label htmlFor="reset-pw-input" className="mb-1 block text-xs font-medium">
                 {t("users.resetInputLabel")}
@@ -609,7 +638,8 @@ export function UsersPage({ me }: UsersPageProps) {
               <input
                 id="reset-pw-input"
                 type="password"
-                minLength={10}
+                minLength={8}
+                maxLength={128}
                 value={resetPasswordInput}
                 onChange={(e) => setResetPasswordInput(e.target.value)}
                 placeholder={t("users.resetInputPlaceholder")}

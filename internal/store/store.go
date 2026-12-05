@@ -332,8 +332,12 @@ type Store interface {
 	CreateOAuthToken(ctx context.Context, tok OAuthToken) error
 	GetOAuthTokenByAccessHash(ctx context.Context, hash string) (*OAuthToken, error)
 	GetOAuthTokenByRefreshHash(ctx context.Context, hash string) (*OAuthToken, error)
+	ConsumeOAuthRefreshToken(ctx context.Context, refreshHash, appID string, now time.Time) (*OAuthToken, error)
 	RevokeOAuthToken(ctx context.Context, id uuid.UUID, revokedAt time.Time) error
 	RevokeOAuthTokensByUser(ctx context.Context, userID uuid.UUID, revokedAt time.Time) error
+
+	// Maintenance
+	CleanupExpired(ctx context.Context, now time.Time) error
 
 	// PATs
 	CreatePAT(ctx context.Context, pat PersonalAccessToken) error

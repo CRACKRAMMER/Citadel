@@ -68,7 +68,7 @@ export function LauncherPage({ me, onNavigate }: LauncherPageProps) {
     };
   };
 
-  const hasLegacySource = me.user?.legacy_source === "inkbranch";
+  const hasLegacySource = Boolean(me.user?.legacy_source);
 
   return (
     <div className="space-y-6">

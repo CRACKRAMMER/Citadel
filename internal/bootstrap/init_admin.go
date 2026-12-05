@@ -101,6 +101,7 @@ func InitSuperAdmin(ctx context.Context, st store.Store, opts InitSuperAdminOpti
 			return nil, err
 		}
 		_ = st.DeleteSessionsByUser(ctx, existing.ID)
+		_ = st.RevokeOAuthTokensByUser(ctx, existing.ID, now)
 		refetched, err := st.GetUserByID(ctx, existing.ID)
 		if err != nil {
 			return nil, err

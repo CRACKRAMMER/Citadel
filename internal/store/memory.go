@@ -670,6 +670,30 @@ func (m *MemoryStore) GetOAuthTokenByRefreshHash(_ context.Context, hash string)
 	return nil, nil
 }
 
+func (m *MemoryStore) ConsumeOAuthRefreshToken(_ context.Context, refreshHash, appID string, now time.Time) (*OAuthToken, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	now = now.UTC()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for id, t := range m.oauthTokens {
+		if t.RefreshTokenHash != refreshHash || t.AppID != appID || t.RevokedAt != nil {
+			continue
+		}
+		if t.RefreshExpiresAt != nil && !t.RefreshExpiresAt.After(now) {
+			return nil, nil
+		}
+		r := now
+		t.RevokedAt = &r
+		m.oauthTokens[id] = t
+		cp := t
+		cp.Scopes = append([]string(nil), t.Scopes...)
+		return &cp, nil
+	}
+	return nil, nil
+}
+
 func (m *MemoryStore) RevokeOAuthToken(_ context.Context, id uuid.UUID, revokedAt time.Time) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -691,6 +715,43 @@ func (m *MemoryStore) RevokeOAuthTokensByUser(_ context.Context, userID uuid.UUI
 			m.oauthTokens[id] = t
 		}
 	}
+	return nil
+}
+
+func (m *MemoryStore) CleanupExpired(_ context.Context, now time.Time) error {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	now = now.UTC()
+	cutoffDay := now.Add(-24 * time.Hour)
+	cutoffWeek := now.Add(-7 * 24 * time.Hour)
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for id, s := range m.sessions {
+		if s.ExpiresAt.Before(now) {
+			delete(m.sessions, id)
+		}
+	}
+	for k, c := range m.oauthCodes {
+		if c.ExpiresAt.Before(cutoffDay) {
+			delete(m.oauthCodes, k)
+		}
+	}
+	for id, t := range m.oauthTokens {
+		if (t.RevokedAt != nil && t.RevokedAt.Before(cutoffWeek)) ||
+			(t.RefreshExpiresAt != nil && t.RefreshExpiresAt.Before(cutoffWeek)) ||
+			(t.RefreshExpiresAt == nil && t.ExpiresAt.Before(cutoffWeek)) {
+			delete(m.oauthTokens, id)
+		}
+	}
+	keptCodes := m.emailCodes[:0]
+	for _, ec := range m.emailCodes {
+		if !ec.ExpiresAt.Before(cutoffDay) {
+			keptCodes = append(keptCodes, ec)
+		}
+	}
+	m.emailCodes = keptCodes
 	return nil
 }
 

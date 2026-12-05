@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/json"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -223,7 +224,13 @@ func (s *Server) handleLauncher(w http.ResponseWriter, r *http.Request) {
 	}
 
 	type launcherApp struct {
-		store.App
+		AppID        string   `json:"app_id"`
+		Name         string   `json:"name"`
+		Description  string   `json:"description,omitempty"`
+		IconURL      string   `json:"icon_url,omitempty"`
+		PublicURL    string   `json:"public_url,omitempty"`
+		AdminPath    string   `json:"admin_path,omitempty"`
+		LoginPolicy  string   `json:"login_policy"`
 		HealthStatus string   `json:"health_status"`
 		AllowLogin   bool     `json:"allow_login"`
 		AllowAdmin   bool     `json:"allow_admin"`
@@ -242,8 +249,18 @@ func (s *Server) handleLauncher(w http.ResponseWriter, r *http.Request) {
 		if p.User.GlobalRole != store.GlobalRoleSuperAdmin && !access.AllowAdmin && !access.AllowLogin {
 			continue
 		}
+		adminPath := ""
+		if access.AllowAdmin {
+			adminPath = a.AdminPath
+		}
 		out = append(out, launcherApp{
-			App:          a,
+			AppID:        a.AppID,
+			Name:         a.Name,
+			Description:  a.Description,
+			IconURL:      a.IconURL,
+			PublicURL:    a.PublicURL,
+			AdminPath:    adminPath,
+			LoginPolicy:  a.LoginPolicy,
 			HealthStatus: s.probeAppHealth(r.Context(), a),
 			AllowLogin:   access.AllowLogin,
 			AllowAdmin:   access.AllowAdmin,
@@ -305,6 +322,22 @@ type createUserRequest struct {
 	GlobalRole string `json:"global_role"`
 }
 
+func canManagePrivilegedTarget(actor, target *store.User) bool {
+	if actor == nil || target == nil {
+		return false
+	}
+	if actor.GlobalRole == store.GlobalRoleSuperAdmin {
+		return true
+	}
+	if target.GlobalRole == store.GlobalRoleSuperAdmin {
+		return false
+	}
+	if target.GlobalRole == store.GlobalRoleAdmin && target.ID != actor.ID {
+		return false
+	}
+	return true
+}
+
 func (s *Server) handleAdminCreateUser(w http.ResponseWriter, r *http.Request) {
 	actor := principalFromContext(r.Context()).User
 	var req createUserRequest
@@ -312,22 +345,22 @@ func (s *Server) handleAdminCreateUser(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_json", "invalid JSON payload")
 		return
 	}
-	email := strings.ToLower(strings.TrimSpace(req.Email))
-	name := strings.TrimSpace(req.Name)
+	email, emailOK := normalizeAndValidateEmail(req.Email)
+	name, nameOK := normalizeAndValidateName(req.Name)
 	role := strings.TrimSpace(req.GlobalRole)
 	if role == "" {
 		role = store.GlobalRoleUser
 	}
-	if !strings.Contains(email, "@") || name == "" {
-		writeError(w, http.StatusBadRequest, "invalid_user", "valid email and name are required")
+	if !emailOK || !nameOK {
+		writeError(w, http.StatusBadRequest, "invalid_user", "valid email and name (1-80 characters) are required")
 		return
 	}
 	if role != store.GlobalRoleUser && role != store.GlobalRoleAdmin && role != store.GlobalRoleSuperAdmin {
 		writeError(w, http.StatusBadRequest, "invalid_role", "global_role must be user, admin, or super_admin")
 		return
 	}
-	if role == store.GlobalRoleSuperAdmin && actor.GlobalRole != store.GlobalRoleSuperAdmin {
-		writeError(w, http.StatusForbidden, "forbidden", "仅 super_admin 可创建超级管理员账号")
+	if (role == store.GlobalRoleSuperAdmin || role == store.GlobalRoleAdmin) && actor.GlobalRole != store.GlobalRoleSuperAdmin {
+		writeError(w, http.StatusForbidden, "forbidden", "仅 super_admin 可创建管理员或超级管理员账号")
 		return
 	}
 
@@ -337,12 +370,14 @@ func (s *Server) handleAdminCreateUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	now := time.Now().UTC()
 	created, err := s.store.CreateUser(r.Context(), store.User{
-		ID:           uuid.New(),
-		Email:        email,
-		Name:         name,
-		PasswordHash: hash,
-		GlobalRole:   role,
+		ID:              uuid.New(),
+		Email:           email,
+		Name:            name,
+		PasswordHash:    hash,
+		GlobalRole:      role,
+		EmailVerifiedAt: &now,
 	})
 	if err == store.ErrConflict {
 		writeError(w, http.StatusConflict, "email_exists", "该邮箱已被注册")
@@ -394,8 +429,8 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "user not found")
 		return
 	}
-	if target.GlobalRole == store.GlobalRoleSuperAdmin && actor.GlobalRole != store.GlobalRoleSuperAdmin {
-		writeError(w, http.StatusForbidden, "forbidden", "仅 super_admin 可修改超级管理员")
+	if !canManagePrivilegedTarget(actor, target) {
+		writeError(w, http.StatusForbidden, "forbidden", "仅 super_admin 可修改管理员或超级管理员")
 		return
 	}
 
@@ -407,7 +442,12 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 
 	newName := target.Name
 	if req.Name != nil && strings.TrimSpace(*req.Name) != "" {
-		newName = strings.TrimSpace(*req.Name)
+		validatedName, ok := normalizeAndValidateName(*req.Name)
+		if !ok {
+			writeError(w, http.StatusBadRequest, "invalid_name", "name must be 1 to 80 printable characters")
+			return
+		}
+		newName = validatedName
 	}
 	newRole := target.GlobalRole
 	if req.GlobalRole != nil {
@@ -416,8 +456,8 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "invalid_role", "invalid global_role")
 			return
 		}
-		if rVal == store.GlobalRoleSuperAdmin && actor.GlobalRole != store.GlobalRoleSuperAdmin {
-			writeError(w, http.StatusForbidden, "forbidden", "仅 super_admin 可授予超级管理员角色")
+		if (rVal == store.GlobalRoleSuperAdmin || rVal == store.GlobalRoleAdmin) && actor.GlobalRole != store.GlobalRoleSuperAdmin {
+			writeError(w, http.StatusForbidden, "forbidden", "仅 super_admin 可授予管理员或超级管理员角色")
 			return
 		}
 		if target.ID == actor.ID && rVal != actor.GlobalRole {
@@ -469,8 +509,8 @@ func (s *Server) handleAdminResetUserPassword(w http.ResponseWriter, r *http.Req
 		writeError(w, http.StatusNotFound, "not_found", "user not found")
 		return
 	}
-	if target.GlobalRole == store.GlobalRoleSuperAdmin && actor.GlobalRole != store.GlobalRoleSuperAdmin {
-		writeError(w, http.StatusForbidden, "forbidden", "仅 super_admin 可重置超级管理员密码")
+	if !canManagePrivilegedTarget(actor, target) {
+		writeError(w, http.StatusForbidden, "forbidden", "仅 super_admin 可重置管理员或超级管理员密码")
 		return
 	}
 
@@ -528,6 +568,10 @@ func (s *Server) handleAdminUpsertGrant(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusNotFound, "user_not_found", "user not found")
 		return
 	}
+	if !canManagePrivilegedTarget(actor, target) {
+		writeError(w, http.StatusForbidden, "forbidden", "仅 super_admin 可修改管理员或超级管理员的应用授权")
+		return
+	}
 	app, err := s.store.GetAppByID(r.Context(), appID)
 	if err != nil || app == nil {
 		writeError(w, http.StatusNotFound, "app_not_found", "application not found")
@@ -537,6 +581,11 @@ func (s *Server) handleAdminUpsertGrant(w http.ResponseWriter, r *http.Request) 
 	var req upsertGrantRequest
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", "invalid JSON payload")
+		return
+	}
+	customPerms, ok := sanitizeScopeTokens(req.CustomPermissions, 64)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid_permissions", "custom_permissions must contain at most 64 valid permission tokens")
 		return
 	}
 	appRole := strings.TrimSpace(req.AppRole)
@@ -563,7 +612,7 @@ func (s *Server) handleAdminUpsertGrant(w http.ResponseWriter, r *http.Request) 
 		AllowLogin:        req.AllowLogin,
 		AllowAdmin:        req.AllowAdmin,
 		AppRole:           appRole,
-		CustomPermissions: req.CustomPermissions,
+		CustomPermissions: customPerms,
 		GrantedBy:         &actor.ID,
 	})
 	if err != nil {
@@ -748,12 +797,9 @@ func (s *Server) handleAdminAuditLogs(w http.ResponseWriter, r *http.Request) {
 }
 
 func parsePositiveInt(raw string) (int, error) {
-	var n int
-	for _, ch := range raw {
-		if ch < '0' || ch > '9' {
-			return 0, auth.ErrUnauthorized
-		}
-		n = n*10 + int(ch-'0')
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 0 {
+		return 0, auth.ErrUnauthorized
 	}
 	return n, nil
 }

@@ -122,8 +122,13 @@ func (s *Server) handleOAuthAuthorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if scope == "" {
-		scope = "profile email"
+	scope, ok := sanitizeOAuthScope(scope)
+	if !ok {
+		s.renderOAuthErrorHTML(w, lang, http.StatusBadRequest,
+			tr("无效的授权范围", "Invalid Scope"),
+			tr("请求参数 scope 格式无效或超出长度限制。", "The requested scope parameter is malformed or exceeds length limits."),
+			backURL)
+		return
 	}
 	plainCode, codeHash, _, err := crypto.GenerateRandomToken("cit_code_", 24)
 	if err != nil {
@@ -295,9 +300,12 @@ func (s *Server) exchangeRefreshToken(w http.ResponseWriter, r *http.Request, re
 		return
 	}
 	now := time.Now().UTC()
-	existing, err := s.store.GetOAuthTokenByRefreshHash(r.Context(), crypto.HashToken(req.RefreshToken))
-	if err != nil || existing == nil || existing.RevokedAt != nil || existing.AppID != app.AppID ||
-		(existing.RefreshExpiresAt != nil && now.After(*existing.RefreshExpiresAt)) {
+	existing, err := s.store.ConsumeOAuthRefreshToken(r.Context(), crypto.HashToken(req.RefreshToken), app.AppID, now)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to rotate refresh token")
+		return
+	}
+	if existing == nil {
 		writeError(w, http.StatusBadRequest, "invalid_grant", "refresh_token invalid or expired")
 		return
 	}
@@ -306,13 +314,16 @@ func (s *Server) exchangeRefreshToken(w http.ResponseWriter, r *http.Request, re
 		writeError(w, http.StatusForbidden, "access_denied", "user disabled")
 		return
 	}
-	grant, _ := s.store.GetUserAppGrant(r.Context(), user.ID, app.AppID)
+	grant, err := s.store.GetUserAppGrant(r.Context(), user.ID, app.AppID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to query app grant")
+		return
+	}
 	access := auth.EvaluateAppAccess(user, app, grant)
 	if !access.AllowLogin {
 		writeError(w, http.StatusForbidden, "access_denied", "foreground login disabled or ungranted for this user")
 		return
 	}
-	_ = s.store.RevokeOAuthToken(r.Context(), existing.ID, now)
 	s.mintAndReturnOAuthTokens(w, r, user, app, access, existing.Scopes)
 }
 
@@ -495,8 +506,16 @@ func (s *Server) handleOAuthUserinfo(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "unauthorized", "application unavailable")
 		return
 	}
-	grant, _ := s.store.GetUserAppGrant(r.Context(), user.ID, app.AppID)
+	grant, err := s.store.GetUserAppGrant(r.Context(), user.ID, app.AppID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to query app grant")
+		return
+	}
 	access := auth.EvaluateAppAccess(user, app, grant)
+	if !access.AllowLogin {
+		writeError(w, http.StatusForbidden, "access_denied", "foreground login disabled or ungranted for this user")
+		return
+	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"sub":         user.ID.String(),
@@ -528,6 +547,38 @@ func (s *Server) handleOAuthLogout(w http.ResponseWriter, r *http.Request) {
 		target = s.auth.SanitizeReturnURL(r.Context(), rawRD, true)
 	}
 	http.Redirect(w, r, target, http.StatusFound)
+}
+
+func sanitizeOAuthScope(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "profile email", true
+	}
+	if len(trimmed) > 256 {
+		return "", false
+	}
+	for _, r := range trimmed {
+		if r < 0x20 || r == 0x7f {
+			return "", false
+		}
+	}
+	fields := strings.Fields(trimmed)
+	if len(fields) == 0 || len(fields) > 16 {
+		return "", false
+	}
+	seen := make(map[string]struct{}, len(fields))
+	out := make([]string, 0, len(fields))
+	for _, f := range fields {
+		if len(f) > 64 {
+			return "", false
+		}
+		if _, dup := seen[f]; dup {
+			continue
+		}
+		seen[f] = struct{}{}
+		out = append(out, f)
+	}
+	return strings.Join(out, " "), true
 }
 
 func containsExactString(list []string, target string) bool {

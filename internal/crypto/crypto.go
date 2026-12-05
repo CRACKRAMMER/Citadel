@@ -21,14 +21,32 @@ import (
 )
 
 const (
-	argonMemoryKiB uint32 = 64 * 1024
-	argonTime      uint32 = 3
-	argonThreads   uint8  = 4
-	argonKeyLen    uint32 = 32
-	argonSaltLen          = 16
+	argonMemoryKiB    uint32 = 64 * 1024
+	argonTime         uint32 = 3
+	argonThreads      uint8  = 4
+	argonKeyLen       uint32 = 32
+	argonSaltLen             = 16
+	maxArgonMemoryKiB uint32 = 256 * 1024
+	maxArgonTime      uint32 = 16
+	maxArgonThreads   uint8  = 8
+	maxArgonKeyLen           = 128
 )
 
+// argonSem serializes Argon2id allocations (64 MiB per call) so concurrent login
+// requests cannot trigger cgroup OOM kills on memory-constrained hosts.
+var argonSem = make(chan struct{}, 1)
+
+// dummyArgon2Hash is a syntactically valid Argon2id PHC string with identical cost
+// parameters, used to equalize password-verification timing for unknown/disabled accounts.
+const dummyArgon2Hash = "$argon2id$v=19$m=65536,t=3,p=4$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+
 const passwordAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#%^&*-_=+"
+
+func deriveArgon2ID(plain, salt []byte, timeCost, memoryKiB uint32, threads uint8, keyLen uint32) []byte {
+	argonSem <- struct{}{}
+	defer func() { <-argonSem }()
+	return argon2.IDKey(plain, salt, timeCost, memoryKiB, threads, keyLen)
+}
 
 // HashPassword hashes plain using Argon2id and encodes a standard PHC string.
 func HashPassword(plain string) (string, error) {
@@ -42,11 +60,20 @@ func HashPassword(plain string) (string, error) {
 	if _, err := io.ReadFull(rand.Reader, salt); err != nil {
 		return "", fmt.Errorf("generate salt: %w", err)
 	}
-	hash := argon2.IDKey([]byte(plain), salt, argonTime, argonMemoryKiB, argonThreads, argonKeyLen)
+	hash := deriveArgon2ID([]byte(plain), salt, argonTime, argonMemoryKiB, argonThreads, argonKeyLen)
 	b64Salt := base64.RawStdEncoding.EncodeToString(salt)
 	b64Hash := base64.RawStdEncoding.EncodeToString(hash)
 	return fmt.Sprintf("$argon2id$v=%d$m=%d,t=%d,p=%d$%s$%s",
 		argon2.Version, argonMemoryKiB, argonTime, argonThreads, b64Salt, b64Hash), nil
+}
+
+// DummyVerifyPassword runs a constant-cost Argon2id derivation to mitigate account
+// enumeration via login timing side-channels.
+func DummyVerifyPassword(plain string) {
+	if len(plain) == 0 || len(plain) > 128 {
+		plain = "dummy-password-padding"
+	}
+	_, _ = VerifyPassword(plain, dummyArgon2Hash)
 }
 
 // VerifyPassword verifies a plaintext password against a stored Argon2id PHC string in constant time.
@@ -80,11 +107,14 @@ func VerifyPassword(plain, encoded string) (bool, error) {
 		case "t":
 			iter = uint32(v)
 		case "p":
+			if v > 255 {
+				return false, errors.New("argon2id threads out of range")
+			}
 			threads = uint8(v)
 		}
 	}
-	if mem == 0 || iter == 0 || threads == 0 {
-		return false, errors.New("incomplete argon2id params")
+	if mem == 0 || iter == 0 || threads == 0 || mem > maxArgonMemoryKiB || iter > maxArgonTime || threads > maxArgonThreads {
+		return false, errors.New("argon2id params out of bounds")
 	}
 	salt, err := base64.RawStdEncoding.DecodeString(parts[4])
 	if err != nil {
@@ -94,10 +124,10 @@ func VerifyPassword(plain, encoded string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if len(expectedHash) == 0 {
-		return false, errors.New("empty argon2id digest")
+	if len(expectedHash) == 0 || len(expectedHash) > maxArgonKeyLen {
+		return false, errors.New("invalid argon2id digest length")
 	}
-	candidate := argon2.IDKey([]byte(plain), salt, iter, mem, threads, uint32(len(expectedHash)))
+	candidate := deriveArgon2ID([]byte(plain), salt, iter, mem, threads, uint32(len(expectedHash)))
 	return subtle.ConstantTimeCompare(candidate, expectedHash) == 1, nil
 }
 

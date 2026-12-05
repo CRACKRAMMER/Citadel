@@ -167,8 +167,21 @@ type passkeyRegBeginRequest struct {
 	Label string `json:"label"`
 }
 
+const (
+	maxPasskeysPerUser   = 32
+	maxActivePATsPerUser = 50
+)
+
 func (s *Server) handleSecurityPasskeyRegBegin(w http.ResponseWriter, r *http.Request) {
 	p := principalFromContext(r.Context())
+	if !s.auth.AllowRate("sec_pk_reg_begin", p.User.ID.String(), 15, 10*time.Minute) {
+		writeError(w, http.StatusTooManyRequests, "rate_limited", "操作过于频繁，请稍后再试")
+		return
+	}
+	if existing, err := s.store.ListPasskeys(r.Context(), p.User.ID); err == nil && len(existing) >= maxPasskeysPerUser {
+		writeError(w, http.StatusBadRequest, "passkey_limit_reached", "当前账号已达 Passkey 数量上限")
+		return
+	}
 	var req passkeyRegBeginRequest
 	_ = decodeJSONPermissive(r, &req)
 	cid, creation, err := s.auth.BeginPasskeyRegistration(r.Context(), p.User, req.Label, r)
@@ -189,6 +202,14 @@ type passkeyRegFinishRequest struct {
 
 func (s *Server) handleSecurityPasskeyRegFinish(w http.ResponseWriter, r *http.Request) {
 	p := principalFromContext(r.Context())
+	if !s.auth.AllowRate("sec_pk_reg_finish", p.User.ID.String(), 15, 10*time.Minute) {
+		writeError(w, http.StatusTooManyRequests, "rate_limited", "操作过于频繁，请稍后再试")
+		return
+	}
+	if existing, err := s.store.ListPasskeys(r.Context(), p.User.ID); err == nil && len(existing) >= maxPasskeysPerUser {
+		writeError(w, http.StatusBadRequest, "passkey_limit_reached", "当前账号已达 Passkey 数量上限")
+		return
+	}
 	var req passkeyRegFinishRequest
 	if err := decodeJSON(r, &req); err != nil || req.CeremonyID == "" || len(req.Credential) == 0 {
 		writeError(w, http.StatusBadRequest, "invalid_json", "ceremony_id and credential are required")
@@ -310,6 +331,22 @@ type createPATRequest struct {
 
 func (s *Server) handleSecurityPATCreate(w http.ResponseWriter, r *http.Request) {
 	p := principalFromContext(r.Context())
+	if !s.auth.AllowRate("sec_pat_create", p.User.ID.String(), 20, 10*time.Minute) {
+		writeError(w, http.StatusTooManyRequests, "rate_limited", "操作过于频繁，请稍后再试")
+		return
+	}
+	if existing, err := s.store.ListPATsByUser(r.Context(), p.User.ID); err == nil {
+		active := 0
+		for _, item := range existing {
+			if item.RevokedAt == nil {
+				active++
+			}
+		}
+		if active >= maxActivePATsPerUser {
+			writeError(w, http.StatusBadRequest, "pat_limit_reached", "当前账号已达有效访问令牌数量上限")
+			return
+		}
+	}
 	var req createPATRequest
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", "invalid JSON payload")
@@ -320,14 +357,14 @@ func (s *Server) handleSecurityPATCreate(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, "invalid_name", "token name must be 1 to 80 characters")
 		return
 	}
-	allowedApps := cleanStringSlice(req.AllowedApps)
-	if len(allowedApps) == 0 || len(allowedApps) > 32 {
-		writeError(w, http.StatusBadRequest, "invalid_allowed_apps", "至少选择一个允许的应用（最多 32 个）")
+	allowedApps, appsOK := sanitizeScopeTokens(req.AllowedApps, 32)
+	if !appsOK || len(allowedApps) == 0 {
+		writeError(w, http.StatusBadRequest, "invalid_allowed_apps", "至少选择一个合法的应用（最多 32 个）")
 		return
 	}
-	scopes := cleanStringSlice(req.Scopes)
-	if len(scopes) == 0 || len(scopes) > 64 {
-		writeError(w, http.StatusBadRequest, "invalid_scopes", "至少选择一个权限 Scope（最多 64 个）")
+	scopes, scopesOK := sanitizeScopeTokens(req.Scopes, 64)
+	if !scopesOK || len(scopes) == 0 {
+		writeError(w, http.StatusBadRequest, "invalid_scopes", "至少选择一个合法的权限 Scope（最多 64 个）")
 		return
 	}
 
@@ -394,7 +431,10 @@ func (s *Server) handleSecurityPATRevoke(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-func cleanStringSlice(in []string) []string {
+func sanitizeScopeTokens(in []string, maxCount int) ([]string, bool) {
+	if len(in) > maxCount*2 {
+		return nil, false
+	}
 	seen := make(map[string]struct{}, len(in))
 	out := make([]string, 0, len(in))
 	for _, s := range in {
@@ -402,11 +442,22 @@ func cleanStringSlice(in []string) []string {
 		if s == "" {
 			continue
 		}
+		if len(s) > 64 || strings.ContainsAny(s, ", \t\r\n") {
+			return nil, false
+		}
+		for _, ch := range s {
+			if ch < 0x20 || ch == 0x7f {
+				return nil, false
+			}
+		}
 		if _, ok := seen[s]; ok {
 			continue
+		}
+		if len(out) >= maxCount {
+			return nil, false
 		}
 		seen[s] = struct{}{}
 		out = append(out, s)
 	}
-	return out
+	return out, true
 }

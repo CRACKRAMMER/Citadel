@@ -91,6 +91,47 @@ func (s *Server) handleInternalAppRegister(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	iconURL := config.SanitizeBrandLogoURL(req.IconURL)
+	adminPath := strings.TrimSpace(req.AdminPath)
+	if adminPath != "" {
+		if len(adminPath) > 128 || !strings.HasPrefix(adminPath, "/") || strings.HasPrefix(adminPath, "//") || strings.ContainsRune(adminPath, '\\') {
+			writeError(w, http.StatusBadRequest, "invalid_admin_path", "admin_path must be empty or a safe relative path starting with /")
+			return
+		}
+		for _, ch := range adminPath {
+			if ch < 0x20 || ch == 0x7f {
+				writeError(w, http.StatusBadRequest, "invalid_admin_path", "admin_path contains invalid control characters")
+				return
+			}
+		}
+	}
+	cleanRedirects := make([]string, 0, len(req.OAuthRedirectURIs))
+	for _, rawURI := range req.OAuthRedirectURIs {
+		uStr := strings.TrimSpace(rawURI)
+		if uStr == "" {
+			continue
+		}
+		if len(uStr) > 512 {
+			writeError(w, http.StatusBadRequest, "invalid_redirect_uri", "oauth_redirect_uri exceeds maximum length")
+			return
+		}
+		for _, ch := range uStr {
+			if ch < 0x20 || ch == 0x7f {
+				writeError(w, http.StatusBadRequest, "invalid_redirect_uri", "oauth_redirect_uri contains control characters")
+				return
+			}
+		}
+		parsedURI, err := url.Parse(uStr)
+		if err != nil || parsedURI.Scheme == "" {
+			writeError(w, http.StatusBadRequest, "invalid_redirect_uri", "oauth_redirect_uri must be a valid URI with scheme")
+			return
+		}
+		switch strings.ToLower(parsedURI.Scheme) {
+		case "javascript", "data", "vbscript", "file":
+			writeError(w, http.StatusBadRequest, "invalid_redirect_uri", "forbidden oauth_redirect_uri scheme")
+			return
+		}
+		cleanRedirects = append(cleanRedirects, uStr)
+	}
 
 	policy := strings.TrimSpace(req.LoginPolicy)
 	if policy == "" {
@@ -130,14 +171,14 @@ func (s *Server) handleInternalAppRegister(w http.ResponseWriter, r *http.Reques
 		IconURL:                iconURL,
 		PublicURL:              publicURL,
 		APIOrigin:              apiOrigin,
-		AdminPath:              strings.TrimSpace(req.AdminPath),
+		AdminPath:              adminPath,
 		UpstreamURL:            upstream,
 		HealthURL:              healthURL,
 		LoginPolicy:            policy,
 		RegistrationPolicy:     regPolicy,
 		LegacyTokenPassthrough: req.LegacyTokenPassthrough,
 		OAuthClientID:          "cit_app_" + appID,
-		OAuthRedirectURIs:      req.OAuthRedirectURIs,
+		OAuthRedirectURIs:      cleanRedirects,
 		DefinedRoles:           req.DefinedRoles,
 		PublicVisible:          req.PublicVisible,
 		PublicSortOrder:        sortOrder,

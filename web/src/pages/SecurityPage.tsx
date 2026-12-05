@@ -162,8 +162,8 @@ export function SecurityPage({ me, onRefreshMe }: SecurityPageProps) {
     setNotice(null);
     setTotpLoading(true);
     try {
-      const val = regenVerify.trim();
-      const payload = /^\d{6}$/.test(val) ? { code: val } : { password: val };
+      const compact = regenVerify.replace(/\s+/g, "");
+      const payload = /^\d{6}$/.test(compact) ? { code: compact } : { password: regenVerify };
       const res = await api.securityRegenerateRecoveryCodes(payload);
       setFreshRecoveryCodes(res.recovery_codes ?? []);
       setRegenVerify("");
@@ -181,8 +181,8 @@ export function SecurityPage({ me, onRefreshMe }: SecurityPageProps) {
     setNotice(null);
     setTotpLoading(true);
     try {
-      const val = disableVerify.trim();
-      const payload = /^\d{6}$/.test(val) ? { code: val } : { password: val };
+      const compact = disableVerify.replace(/\s+/g, "");
+      const payload = /^\d{6}$/.test(compact) ? { code: compact } : { password: disableVerify };
       await api.securityDisableTOTP(payload);
       setDisableVerify("");
       setFreshRecoveryCodes(null);
@@ -383,7 +383,8 @@ export function SecurityPage({ me, onRefreshMe }: SecurityPageProps) {
                 id="sec-new-pw"
                 type="password"
                 autoComplete="new-password"
-                minLength={10}
+                minLength={8}
+                maxLength={128}
                 required
                 value={newPw}
                 onChange={(e) => setNewPw(e.target.value)}

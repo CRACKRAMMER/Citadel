@@ -402,23 +402,25 @@ export function LoginPage({ onAuthenticated, onNavigate }: LoginPageProps) {
         )}
       </div>
 
-      <div
-        className="flex flex-wrap items-center justify-center gap-2 text-xs"
-        style={{ color: "var(--text-secondary)" }}
-      >
-        <span>{t("login.noAccount", { brand: branding.name })}</span>
-        <a
-          href={registerHref}
-          onClick={(e) => {
-            e.preventDefault();
-            onNavigate(registerHref);
-          }}
-          className="font-medium underline underline-offset-2"
-          style={{ color: "var(--accent-text)" }}
+      {branding.allow_registration && (
+        <div
+          className="flex flex-wrap items-center justify-center gap-2 text-xs"
+          style={{ color: "var(--text-secondary)" }}
         >
-          {t("login.registerLink", { brand: branding.name })}
-        </a>
-      </div>
+          <span>{t("login.noAccount", { brand: branding.name })}</span>
+          <a
+            href={registerHref}
+            onClick={(e) => {
+              e.preventDefault();
+              onNavigate(registerHref);
+            }}
+            className="font-medium underline underline-offset-2"
+            style={{ color: "var(--accent-text)" }}
+          >
+            {t("login.registerLink", { brand: branding.name })}
+          </a>
+        </div>
+      )}
 
       <p
         className="mx-auto max-w-sm text-center text-xs leading-relaxed text-balance"

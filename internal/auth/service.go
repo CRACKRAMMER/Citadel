@@ -135,6 +135,7 @@ type Service struct {
 
 	mu            sync.Mutex
 	mfaChallenges map[string]mfaPending
+	totpUsed      map[string]time.Time
 	regSessions   map[string]passkeyCeremony
 	loginSessions map[string]passkeyCeremony
 	rateLimiter   *RateLimiter
@@ -145,6 +146,7 @@ func NewService(cfg *config.Config, st store.Store) *Service {
 		cfg:           cfg,
 		store:         st,
 		mfaChallenges: make(map[string]mfaPending),
+		totpUsed:      make(map[string]time.Time),
 		regSessions:   make(map[string]passkeyCeremony),
 		loginSessions: make(map[string]passkeyCeremony),
 		rateLimiter:   NewRateLimiter(),
@@ -227,6 +229,11 @@ func (s *Service) cleanupExpiredLocked() {
 			delete(s.mfaChallenges, k)
 		}
 	}
+	for k, exp := range s.totpUsed {
+		if now.After(exp) {
+			delete(s.totpUsed, k)
+		}
+	}
 	for k, v := range s.regSessions {
 		if now.After(v.ExpiresAt) {
 			delete(s.regSessions, k)
@@ -237,6 +244,39 @@ func (s *Service) cleanupExpiredLocked() {
 			delete(s.loginSessions, k)
 		}
 	}
+}
+
+// validateAndConsumeTOTP validates a 6-digit TOTP code and prevents single-window replay.
+func (s *Service) validateAndConsumeTOTP(userID uuid.UUID, secret, code string) bool {
+	trimmed := strings.TrimSpace(code)
+	if !totp.Validate(trimmed, secret) {
+		return false
+	}
+	key := userID.String() + ":" + crypto.HashToken(trimmed)
+	now := time.Now().UTC()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if exp, used := s.totpUsed[key]; used && now.Before(exp) {
+		return false
+	}
+	if len(s.totpUsed) >= maxInMemoryChallenges {
+		s.cleanupExpiredLocked()
+		if len(s.totpUsed) >= maxInMemoryChallenges {
+			var oldestKey string
+			var oldestTime time.Time
+			for k, t := range s.totpUsed {
+				if oldestKey == "" || t.Before(oldestTime) {
+					oldestKey = k
+					oldestTime = t
+				}
+			}
+			if oldestKey != "" {
+				delete(s.totpUsed, oldestKey)
+			}
+		}
+	}
+	s.totpUsed[key] = now.Add(90 * time.Second)
+	return true
 }
 
 func evictOldestMFA(m map[string]mfaPending) {
@@ -277,6 +317,7 @@ func evictOldestCeremony(m map[string]passkeyCeremony) {
 func (s *Service) LoginWithPassword(ctx context.Context, email, password string, r *http.Request) (*LoginOutcome, error) {
 	u, err := s.store.GetUserByEmail(ctx, strings.TrimSpace(email))
 	if err != nil || u == nil || u.Disabled {
+		crypto.DummyVerifyPassword(password)
 		return nil, ErrUnauthorized
 	}
 	ok, err := crypto.VerifyPassword(password, u.PasswordHash)
@@ -312,12 +353,20 @@ func (s *Service) LoginWithPassword(ctx context.Context, email, password string,
 // VerifyMFACode completes a pending TOTP or one-time recovery code challenge.
 func (s *Service) VerifyMFACode(ctx context.Context, mfaToken, code string, r *http.Request) (*LoginOutcome, error) {
 	hashKey := crypto.HashToken(strings.TrimSpace(mfaToken))
+	now := time.Now().UTC()
+
+	// Atomically reserve an attempt slot before performing verification to prevent concurrent bursts.
 	s.mu.Lock()
 	s.cleanupExpiredLocked()
 	pend, ok := s.mfaChallenges[hashKey]
-	if ok && (time.Now().UTC().After(pend.ExpiresAt) || pend.Attempts >= maxMFAChallengeTries) {
-		delete(s.mfaChallenges, hashKey)
-		ok = false
+	if ok {
+		if now.After(pend.ExpiresAt) || pend.Attempts >= maxMFAChallengeTries {
+			delete(s.mfaChallenges, hashKey)
+			ok = false
+		} else {
+			pend.Attempts++
+			s.mfaChallenges[hashKey] = pend
+		}
 	}
 	s.mu.Unlock()
 	if !ok {
@@ -340,29 +389,38 @@ func (s *Service) VerifyMFACode(ctx context.Context, mfaToken, code string, r *h
 	}
 
 	trimmed := strings.TrimSpace(code)
-	valid := totp.Validate(trimmed, string(secretBytes))
+	valid := s.validateAndConsumeTOTP(u.ID, string(secretBytes), trimmed)
+	usedRecovery := false
+	matchedIdx := -1
 	if !valid {
 		norm := crypto.HashToken(crypto.NormalizeRecoveryCode(trimmed))
-		matchedIdx := -1
 		for idx, h := range rec.RecoveryCodeHashes {
 			if subtle.ConstantTimeCompare([]byte(h), []byte(norm)) == 1 {
 				matchedIdx = idx
+				usedRecovery = true
 				break
 			}
 		}
-		if matchedIdx < 0 {
+		if !usedRecovery {
 			s.mu.Lock()
-			if cur, still := s.mfaChallenges[hashKey]; still {
-				cur.Attempts++
-				if cur.Attempts >= maxMFAChallengeTries {
-					delete(s.mfaChallenges, hashKey)
-				} else {
-					s.mfaChallenges[hashKey] = cur
-				}
+			if cur, still := s.mfaChallenges[hashKey]; still && cur.Attempts >= maxMFAChallengeTries {
+				delete(s.mfaChallenges, hashKey)
 			}
 			s.mu.Unlock()
 			return nil, ErrInvalidMFACode
 		}
+	}
+
+	// Atomically consume the MFA challenge so concurrent requests cannot succeed twice.
+	s.mu.Lock()
+	_, stillPending := s.mfaChallenges[hashKey]
+	delete(s.mfaChallenges, hashKey)
+	s.mu.Unlock()
+	if !stillPending {
+		return nil, ErrUnauthorized
+	}
+
+	if usedRecovery {
 		updated := make([]string, 0, len(rec.RecoveryCodeHashes)-1)
 		updated = append(updated, rec.RecoveryCodeHashes[:matchedIdx]...)
 		updated = append(updated, rec.RecoveryCodeHashes[matchedIdx+1:]...)
@@ -372,9 +430,6 @@ func (s *Service) VerifyMFACode(ctx context.Context, mfaToken, code string, r *h
 		}
 	}
 
-	s.mu.Lock()
-	delete(s.mfaChallenges, hashKey)
-	s.mu.Unlock()
 	return s.IssueSessionOutcome(ctx, u, true, r)
 }
 
@@ -390,7 +445,7 @@ func (s *Service) VerifyUserTOTPOrPassword(ctx context.Context, u *store.User, p
 		rec, err := s.store.GetTOTP(ctx, u.ID)
 		if err == nil && rec != nil && rec.Enabled {
 			raw, err := crypto.DecryptBytes(s.cfg.MasterKey[:], rec.EncryptedSecret)
-			if err == nil && totp.Validate(strings.TrimSpace(totpCode), string(raw)) {
+			if err == nil && s.validateAndConsumeTOTP(u.ID, string(raw), totpCode) {
 				return true, nil
 			}
 		}
@@ -593,7 +648,7 @@ func (s *Service) EnableTOTP(ctx context.Context, userID uuid.UUID, code string)
 	if err != nil {
 		return err
 	}
-	if !totp.Validate(strings.TrimSpace(code), string(raw)) {
+	if !s.validateAndConsumeTOTP(userID, string(raw), code) {
 		return ErrInvalidMFACode
 	}
 	now := time.Now().UTC()
@@ -658,11 +713,15 @@ func (s *Service) newWebAuthn(r *http.Request) (*webauthn.WebAuthn, error) {
 	rpID := s.cfg.WebAuthnRPID
 	origins := append([]string(nil), s.cfg.WebAuthnOrigins...)
 
-	if r != nil {
+	// Only dynamically accept localhost/dev origins in DevMode or local loopback development.
+	// Production strictly enforces configured WebAuthnOrigins (HTTPS PublicURL).
+	if r != nil && (s.cfg.DevMode || rpID == "localhost" || rpID == "127.0.0.1") {
 		if orig := strings.TrimSpace(r.Header.Get("Origin")); orig != "" {
 			if ou, err := url.Parse(orig); err == nil && ou.Hostname() != "" {
-				if ou.Hostname() == rpID || strings.HasSuffix(ou.Hostname(), "."+rpID) || rpID == "localhost" || rpID == "127.0.0.1" {
-					origins = appendUnique(origins, ou.Scheme+"://"+ou.Host)
+				scheme := strings.ToLower(ou.Scheme)
+				host := strings.ToLower(ou.Hostname())
+				if (scheme == "http" || scheme == "https") && (host == "localhost" || host == "127.0.0.1" || host == strings.ToLower(rpID)) {
+					origins = appendUnique(origins, scheme+"://"+ou.Host)
 				}
 			}
 		}

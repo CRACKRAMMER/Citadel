@@ -949,6 +949,39 @@ func (p *PostgresStore) getOAuthTokenWhere(ctx context.Context, where, arg strin
 	return &t, nil
 }
 
+func (p *PostgresStore) ConsumeOAuthRefreshToken(ctx context.Context, refreshHash, appID string, now time.Time) (*OAuthToken, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	var t OAuthToken
+	var storedRefresh *string
+	err := p.pool.QueryRow(ctx, `
+		UPDATE citadel.oauth_tokens
+		SET revoked_at = $3
+		WHERE refresh_token_hash = $1
+		  AND app_id = $2
+		  AND revoked_at IS NULL
+		  AND (refresh_expires_at IS NULL OR refresh_expires_at > $3)
+		RETURNING id, user_id, app_id, access_token_hash, refresh_token_hash, scopes, expires_at, refresh_expires_at, revoked_at, created_at
+	`, refreshHash, appID, now.UTC()).Scan(
+		&t.ID, &t.UserID, &t.AppID, &t.AccessTokenHash, &storedRefresh,
+		&t.Scopes, &t.ExpiresAt, &t.RefreshExpiresAt, &t.RevokedAt, &t.CreatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if storedRefresh != nil {
+		t.RefreshTokenHash = *storedRefresh
+	}
+	if t.Scopes == nil {
+		t.Scopes = []string{}
+	}
+	return &t, nil
+}
+
 func (p *PostgresStore) RevokeOAuthToken(ctx context.Context, id uuid.UUID, revokedAt time.Time) error {
 	_, err := p.pool.Exec(ctx, `UPDATE citadel.oauth_tokens SET revoked_at = $1 WHERE id = $2`, revokedAt.UTC(), id)
 	return err
@@ -957,6 +990,34 @@ func (p *PostgresStore) RevokeOAuthToken(ctx context.Context, id uuid.UUID, revo
 func (p *PostgresStore) RevokeOAuthTokensByUser(ctx context.Context, userID uuid.UUID, revokedAt time.Time) error {
 	_, err := p.pool.Exec(ctx, `UPDATE citadel.oauth_tokens SET revoked_at = $1 WHERE user_id = $2 AND revoked_at IS NULL`, revokedAt.UTC(), userID)
 	return err
+}
+
+func (p *PostgresStore) CleanupExpired(ctx context.Context, now time.Time) error {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	now = now.UTC()
+	cutoffDay := now.Add(-24 * time.Hour)
+	cutoffWeek := now.Add(-7 * 24 * time.Hour)
+
+	if _, err := p.pool.Exec(ctx, `DELETE FROM citadel.sessions WHERE expires_at < $1`, now); err != nil {
+		return err
+	}
+	if _, err := p.pool.Exec(ctx, `DELETE FROM citadel.oauth_codes WHERE expires_at < $1`, cutoffDay); err != nil {
+		return err
+	}
+	if _, err := p.pool.Exec(ctx, `
+		DELETE FROM citadel.oauth_tokens
+		WHERE (revoked_at IS NOT NULL AND revoked_at < $1)
+		   OR (refresh_expires_at IS NOT NULL AND refresh_expires_at < $1)
+		   OR (refresh_expires_at IS NULL AND expires_at < $1)
+	`, cutoffWeek); err != nil {
+		return err
+	}
+	if _, err := p.pool.Exec(ctx, `DELETE FROM citadel.email_verification_codes WHERE expires_at < $1`, cutoffDay); err != nil {
+		return err
+	}
+	return nil
 }
 
 func (p *PostgresStore) CreatePAT(ctx context.Context, pat PersonalAccessToken) error {

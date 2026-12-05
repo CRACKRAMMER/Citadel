@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"html"
 	"io"
@@ -9,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -42,6 +45,7 @@ type Server struct {
 	turnstile         turnstile.Verifier
 	distFS            fs.FS
 	renderedIndexHTML []byte
+	cspHeader         string
 	router            *chi.Mux
 	httpClient        *http.Client
 
@@ -97,8 +101,44 @@ func New(cfg *config.Config, st store.Store, authSvc *auth.Service, distFS fs.FS
 		}
 	}
 	s.renderedIndexHTML = s.buildSPAIndexHTML()
+	s.cspHeader = s.buildCSPHeader()
 	s.routes()
 	return s
+}
+
+var inlineScriptTagRe = regexp.MustCompile(`(?s)<script>(.*?)</script>`)
+
+func (s *Server) buildCSPHeader() string {
+	scriptParts := []string{"'self'"}
+	if len(s.renderedIndexHTML) > 0 {
+		for _, m := range inlineScriptTagRe.FindAllSubmatch(s.renderedIndexHTML, -1) {
+			if len(m) < 2 || len(m[1]) == 0 {
+				continue
+			}
+			sum := sha256.Sum256(m[1])
+			scriptParts = append(scriptParts, "'sha256-"+base64.StdEncoding.EncodeToString(sum[:])+"'")
+		}
+	}
+	frameSrc := "'none'"
+	connectSrc := "'self'"
+	if s.turnstile != nil && s.turnstile.Enabled() {
+		scriptParts = append(scriptParts, "https://challenges.cloudflare.com")
+		frameSrc = "https://challenges.cloudflare.com"
+		connectSrc = "'self' https://challenges.cloudflare.com"
+	}
+	return strings.Join([]string{
+		"default-src 'self'",
+		"base-uri 'self'",
+		"object-src 'none'",
+		"frame-ancestors 'none'",
+		"form-action 'self'",
+		"script-src " + strings.Join(scriptParts, " "),
+		"style-src 'self' 'unsafe-inline'",
+		"img-src 'self' data: https:",
+		"font-src 'self' data:",
+		"connect-src " + connectSrc,
+		"frame-src " + frameSrc,
+	}, "; ")
 }
 
 func (s *Server) brandName() string {
@@ -112,7 +152,7 @@ func (s *Server) Handler() http.Handler {
 func (s *Server) routes() {
 	r := s.router
 	r.Use(middleware.Recoverer)
-	r.Use(securityHeadersMiddleware)
+	r.Use(s.securityHeadersMiddleware)
 
 	// Health check
 	r.Get("/healthz", s.handleHealthz)
@@ -204,12 +244,18 @@ func (s *Server) routes() {
 	r.NotFound(s.handleSPAFallback)
 }
 
-func securityHeadersMiddleware(next http.Handler) http.Handler {
+func (s *Server) securityHeadersMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+		if s.cspHeader != "" {
+			w.Header().Set("Content-Security-Policy", s.cspHeader)
+		}
+		if s.cfg != nil && s.cfg.IsSecureCookie() {
+			w.Header().Set("Strict-Transport-Security", "max-age=31536000")
+		}
 		next.ServeHTTP(w, r)
 	})
 }
@@ -394,7 +440,6 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
 			"status":    "degraded",
 			"db":        "error",
-			"error":     err.Error(),
 			"timestamp": time.Now().UTC().Format(time.RFC3339),
 		})
 		return

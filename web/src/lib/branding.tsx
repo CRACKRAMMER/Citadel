@@ -13,6 +13,7 @@ export interface BrandConfig {
   webauthn_rp_id: string;
   default_background: BackgroundPreset;
   background_image_url: string;
+  allow_registration: boolean;
 }
 
 function defaultHost(): string {
@@ -33,7 +34,8 @@ export const DEFAULT_BRANDING: BrandConfig = {
   public_host: defaultHost(),
   webauthn_rp_id: defaultHostname(),
   default_background: "minimal",
-  background_image_url: ""
+  background_image_url: "",
+  allow_registration: true
 };
 
 function sanitizeBackgroundPreset(raw: unknown, hasCustomImage: boolean): BackgroundPreset {
@@ -96,6 +98,8 @@ function normalizeBranding(input: Partial<BrandConfig> | null | undefined): Bran
     input?.default_background,
     background_image_url !== ""
   );
+  const allow_registration =
+    typeof input?.allow_registration === "boolean" ? input.allow_registration : true;
 
   return {
     name,
@@ -107,7 +111,8 @@ function normalizeBranding(input: Partial<BrandConfig> | null | undefined): Bran
     public_host,
     webauthn_rp_id,
     default_background,
-    background_image_url
+    background_image_url,
+    allow_registration
   };
 }
 

@@ -345,13 +345,13 @@ func (s *Server) handleAuthRegisterSendCode(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	if !s.verifyTurnstileIfEnabled(w, r, req.TurnstileToken, "register_send_code") {
-		return
-	}
-
 	regCtx := s.resolveRegisterContext(r.Context(), req.ClientID, req.RD)
 	if !regCtx.Allowed {
 		writeError(w, http.StatusForbidden, "registration_disabled", regCtx.Reason)
+		return
+	}
+
+	if !s.verifyTurnstileIfEnabled(w, r, req.TurnstileToken, "register_send_code") {
 		return
 	}
 

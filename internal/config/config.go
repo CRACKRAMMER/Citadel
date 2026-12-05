@@ -25,6 +25,7 @@ type Branding struct {
 	WebAuthnRPID       string `json:"webauthn_rp_id"`
 	DefaultBackground  string `json:"default_background"`
 	BackgroundImageURL string `json:"background_image_url"`
+	AllowRegistration  bool   `json:"allow_registration"`
 }
 
 // Config holds runtime configuration for citadeld.
@@ -378,12 +379,14 @@ func (c *Config) PublicBranding() Branding {
 	baseURL := ""
 	bgImageURL := ""
 	defaultBg := "minimal"
+	allowReg := true
 	if c != nil {
 		mark = sanitizeBrandText(c.BrandMark, 12)
 		logoURL = SanitizeBrandLogoURL(c.BrandLogoURL)
 		faviconURL = SanitizeBrandLogoURL(c.BrandFaviconURL)
 		bgImageURL = SanitizeBrandLogoURL(c.BackgroundImageURL)
 		defaultBg = SanitizeBackgroundPreset(c.DefaultBackground, bgImageURL != "")
+		allowReg = c.AllowRegistration
 		if sub := sanitizeBrandText(c.BrandSubtitle, 80); sub != "" {
 			subtitle = sub
 		}
@@ -416,6 +419,7 @@ func (c *Config) PublicBranding() Branding {
 		WebAuthnRPID:       rpID,
 		DefaultBackground:  defaultBg,
 		BackgroundImageURL: bgImageURL,
+		AllowRegistration:  allowReg,
 	}
 }
 
