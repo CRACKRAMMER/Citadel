@@ -291,6 +291,8 @@ func (s *Server) routes() {
 			adm.Get("/admin/apps", s.handleAdminListApps)
 			adm.Patch("/admin/apps/{appID}/policy", s.handleAdminUpdateAppPolicy)
 			adm.Patch("/admin/apps/{appID}/portal", s.handleAdminUpdateAppPortal)
+			adm.Get("/admin/settings/app-defaults", s.handleAdminGetAppDefaults)
+			adm.Put("/admin/settings/app-defaults", s.handleAdminUpdateAppDefaults)
 
 			adm.Get("/admin/audit-logs", s.handleAdminAuditLogs)
 		})

@@ -267,6 +267,11 @@ type AuditQuery struct {
 	Offset int
 }
 
+const (
+	SettingKeyDefaultAppLoginPolicy        = "default_app_login_policy"
+	SettingKeyDefaultAppRegistrationPolicy = "default_app_registration_policy"
+)
+
 type EmailVerificationCode struct {
 	ID          uuid.UUID  `json:"id"`
 	Email       string     `json:"email"`
@@ -368,6 +373,10 @@ type Store interface {
 	// Email Verification Codes
 	IssueEmailVerificationCode(ctx context.Context, rec EmailVerificationCode, resendCooldown time.Duration) (EmailVerificationCode, error)
 	VerifyAndConsumeEmailCode(ctx context.Context, email, purpose, codeHash string, now time.Time) error
+
+	// System Settings
+	GetSystemSetting(ctx context.Context, key string) (string, bool, error)
+	SetSystemSetting(ctx context.Context, key, value string) error
 
 	// Audit Logs
 	CreateAuditLog(ctx context.Context, entry AuditLog) error

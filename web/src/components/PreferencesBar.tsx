@@ -29,6 +29,7 @@ interface PopoverMenuProps {
   align?: "start" | "end";
   placement?: "bottom" | "top";
   fullWidth?: boolean;
+  iconOnly?: boolean;
 }
 
 function supportsCommandInvokers(): boolean {
@@ -57,7 +58,8 @@ function DropdownMenu({
   sections,
   align = "end",
   placement = "bottom",
-  fullWidth = false
+  fullWidth = false,
+  iconOnly = false
 }: PopoverMenuProps) {
   const triggerId = useId();
   const popoverId = useId();
@@ -262,7 +264,7 @@ function DropdownMenu({
   } as Record<string, string>;
 
   return (
-    <div className={fullWidth ? "min-w-0 flex-1" : "inline-flex"}>
+    <div className={fullWidth && !iconOnly ? "min-w-0 flex-1" : "inline-flex"}>
       <button
         ref={triggerRef}
         id={triggerId}
@@ -270,23 +272,34 @@ function DropdownMenu({
         aria-haspopup="menu"
         aria-expanded={open}
         aria-label={triggerAriaLabel}
+        title={iconOnly ? triggerAriaLabel : undefined}
         onPointerDown={handleTriggerPointerDown}
         onClick={handleTriggerClick}
         onKeyDown={handleTriggerKeyDown}
-        className={`citadel-menu-trigger ${fullWidth ? "w-full" : ""}`}
+        className={`citadel-menu-trigger ${
+          iconOnly ? "citadel-menu-trigger-icon" : fullWidth ? "w-full" : ""
+        }`}
         {...invokerProps}
       >
-        <span className="inline-flex items-center gap-1.5 min-w-0">
+        {iconOnly ? (
           <span aria-hidden="true" className="inline-flex shrink-0" style={{ color: "var(--text-secondary)" }}>
             {triggerIcon}
           </span>
-          <span className="truncate">{triggerLabel}</span>
-        </span>
-        <ChevronDown
-          aria-hidden="true"
-          className={`h-3.5 w-3.5 shrink-0 transition-transform duration-150 ${open ? "rotate-180" : ""}`}
-          style={{ color: "var(--text-secondary)" }}
-        />
+        ) : (
+          <>
+            <span className="inline-flex items-center gap-1.5 min-w-0">
+              <span aria-hidden="true" className="inline-flex shrink-0" style={{ color: "var(--text-secondary)" }}>
+                {triggerIcon}
+              </span>
+              <span className="truncate">{triggerLabel}</span>
+            </span>
+            <ChevronDown
+              aria-hidden="true"
+              className={`h-3.5 w-3.5 shrink-0 transition-transform duration-150 ${open ? "rotate-180" : ""}`}
+              style={{ color: "var(--text-secondary)" }}
+            />
+          </>
+        )}
       </button>
 
       <div
@@ -360,7 +373,7 @@ function DropdownMenu({
 }
 
 interface PreferencesBarProps {
-  placement?: "topbar" | "sidebar";
+  placement?: "topbar" | "sidebar" | "sidebar-collapsed";
 }
 
 export function PreferencesBar({ placement = "topbar" }: PreferencesBarProps) {
@@ -480,13 +493,16 @@ export function PreferencesBar({ placement = "topbar" }: PreferencesBarProps) {
   ];
 
   const isSidebar = placement === "sidebar";
+  const isSidebarCollapsed = placement === "sidebar-collapsed";
 
   return (
     <div
       className={
-        isSidebar
-          ? "flex items-center gap-2 w-full"
-          : "inline-flex items-center gap-2"
+        isSidebarCollapsed
+          ? "flex flex-col items-center gap-2"
+          : isSidebar
+            ? "flex items-center gap-2 w-full"
+            : "inline-flex items-center gap-2"
       }
     >
       <DropdownMenu
@@ -494,18 +510,20 @@ export function PreferencesBar({ placement = "topbar" }: PreferencesBarProps) {
         triggerLabel={themeTriggerLabel}
         triggerAriaLabel={`${t("pref.appearance")}: ${themeTriggerLabel}`}
         sections={appearanceSections}
-        align={isSidebar ? "start" : "end"}
-        placement={isSidebar ? "top" : "bottom"}
+        align={isSidebar || isSidebarCollapsed ? "start" : "end"}
+        placement={isSidebar || isSidebarCollapsed ? "top" : "bottom"}
         fullWidth={isSidebar}
+        iconOnly={isSidebarCollapsed}
       />
       <DropdownMenu
         triggerIcon={<Globe className="h-3.5 w-3.5" />}
         triggerLabel={langTriggerLabel}
         triggerAriaLabel={`${t("pref.language")}: ${langTriggerLabel}`}
         sections={langSections}
-        align="end"
-        placement={isSidebar ? "top" : "bottom"}
+        align={isSidebarCollapsed ? "start" : "end"}
+        placement={isSidebar || isSidebarCollapsed ? "top" : "bottom"}
         fullWidth={isSidebar}
+        iconOnly={isSidebarCollapsed}
       />
     </div>
   );

@@ -24,6 +24,7 @@ type MemoryStore struct {
 	oauthCodes  map[string]OAuthCode
 	oauthTokens map[uuid.UUID]OAuthToken
 	pats        map[uuid.UUID]PersonalAccessToken
+	settings    map[string]string
 	emailCodes  []EmailVerificationCode
 	audits      []AuditLog
 }
@@ -39,6 +40,7 @@ func NewMemoryStore() *MemoryStore {
 		oauthCodes:  make(map[string]OAuthCode),
 		oauthTokens: make(map[uuid.UUID]OAuthToken),
 		pats:        make(map[uuid.UUID]PersonalAccessToken),
+		settings:    make(map[string]string),
 	}
 }
 
@@ -1179,4 +1181,22 @@ func (m *MemoryStore) VerifyAndConsumeEmailCode(_ context.Context, email, purpos
 		return nil
 	}
 	return ErrInvalidOrExpiredCode
+}
+
+func (m *MemoryStore) GetSystemSetting(_ context.Context, key string) (string, bool, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	val, ok := m.settings[strings.TrimSpace(key)]
+	return val, ok, nil
+}
+
+func (m *MemoryStore) SetSystemSetting(_ context.Context, key, value string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	key = strings.TrimSpace(key)
+	if m.settings == nil {
+		m.settings = make(map[string]string)
+	}
+	m.settings[key] = strings.TrimSpace(value)
+	return nil
 }

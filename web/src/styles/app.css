@@ -709,3 +709,46 @@ dialog::backdrop {
     content: var(--label-7, "列 7");
   }
 }
+
+/* Desktop Sidebar Resize & Rail Helpers */
+.citadel-sidebar-scroll {
+  overscroll-behavior: contain;
+}
+
+.citadel-sidebar-resizer {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-end: -4px;
+  inline-size: 8px;
+  cursor: col-resize;
+  touch-action: none;
+  z-index: 30;
+  background: transparent;
+}
+
+.citadel-sidebar-resizer::after {
+  content: "";
+  position: absolute;
+  inset-block: 0;
+  inset-inline: 3px;
+  inline-size: 2px;
+  background-color: transparent;
+  transition: background-color 140ms ease;
+}
+
+.citadel-sidebar-resizer:hover::after,
+.citadel-sidebar-resizer[data-dragging="true"]::after,
+.citadel-sidebar-resizer:focus-visible::after {
+  background-color: var(--accent);
+}
+
+.citadel-sidebar-resizer:focus-visible {
+  outline: none;
+}
+
+.citadel-menu-trigger.citadel-menu-trigger-icon {
+  justify-content: center;
+  padding: 0.45rem;
+  inline-size: 2.25rem;
+  block-size: 2.25rem;
+}

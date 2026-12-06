@@ -1,6 +1,19 @@
 import { useEffect, useState } from "react";
-import { Check, ChevronDown, Globe, RefreshCw, Save, ShieldCheck } from "lucide-react";
-import { api, type AppDefinition, type AppPublicMeta } from "../lib/api";
+import {
+  Check,
+  ChevronDown,
+  Globe,
+  RefreshCw,
+  Save,
+  ShieldCheck,
+  SlidersHorizontal
+} from "lucide-react";
+import {
+  api,
+  type AppDefaultsResponse,
+  type AppDefinition,
+  type AppPublicMeta
+} from "../lib/api";
 import { useBranding } from "../lib/branding";
 import { useI18n } from "../lib/i18n";
 
@@ -35,8 +48,10 @@ export function AppsPage() {
   const branding = useBranding();
   const { t, localizeError } = useI18n();
   const [apps, setApps] = useState<AppDefinition[]>([]);
+  const [appDefaults, setAppDefaults] = useState<AppDefaultsResponse | null>(null);
   const [portalDrafts, setPortalDrafts] = useState<Record<string, PortalDraft>>({});
   const [loading, setLoading] = useState(true);
+  const [savingDefaults, setSavingDefaults] = useState(false);
   const [savingAppId, setSavingAppId] = useState<string | null>(null);
   const [savingPortalAppId, setSavingPortalAppId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -81,9 +96,13 @@ export function AppsPage() {
     setLoading(true);
     setError(null);
     try {
-      const res = await api.adminListApps();
+      const [res, defaultsRes] = await Promise.all([
+        api.adminListApps(),
+        api.adminGetAppDefaults()
+      ]);
       const list = res.apps ?? [];
       setApps(list);
+      setAppDefaults(defaultsRes);
       const drafts: Record<string, PortalDraft> = {};
       for (const a of list) {
         drafts[a.app_id] = buildPortalDraft(a);
@@ -93,6 +112,43 @@ export function AppsPage() {
       setError(localizeError(err, "apps.errLoad"));
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleUpdateAppDefaults = async (payload: {
+    default_login_policy?: AppDefinition["login_policy"];
+    default_registration_policy?: AppDefinition["registration_policy"];
+  }) => {
+    if (!appDefaults || !appDefaults.can_edit || savingDefaults) return;
+    if (
+      payload.default_login_policy &&
+      payload.default_login_policy === appDefaults.default_login_policy &&
+      !payload.default_registration_policy
+    ) {
+      return;
+    }
+    if (
+      payload.default_registration_policy &&
+      payload.default_registration_policy === appDefaults.default_registration_policy &&
+      !payload.default_login_policy
+    ) {
+      return;
+    }
+    setSavingDefaults(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const updated = await api.adminUpdateAppDefaults(payload);
+      setAppDefaults(updated);
+      if (payload.default_login_policy) {
+        setNotice(t("apps.defaultsUpdatedLogin", { policy: payload.default_login_policy }));
+      } else if (payload.default_registration_policy) {
+        setNotice(t("apps.defaultsUpdatedReg", { policy: payload.default_registration_policy }));
+      }
+    } catch (err) {
+      setError(localizeError(err, "apps.defaultsErrUpdate"));
+    } finally {
+      setSavingDefaults(false);
     }
   };
 
@@ -225,6 +281,163 @@ export function AppsPage() {
         </div>
       ) : (
         <div className="space-y-5">
+          {appDefaults && (
+            <section className="surface-card p-6 space-y-5">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <SlidersHorizontal
+                      className="h-4 w-4 shrink-0"
+                      style={{ color: "var(--accent-text)" }}
+                    />
+                    <h2 className="text-lg font-semibold">{t("apps.defaultsTitle")}</h2>
+                    <span
+                      className="rounded-full px-2.5 py-0.5 text-xs font-medium"
+                      style={{
+                        backgroundColor:
+                          appDefaults.source === "database"
+                            ? "var(--accent-soft)"
+                            : "var(--bg-surface-muted)",
+                        color:
+                          appDefaults.source === "database"
+                            ? "var(--accent-text)"
+                            : "var(--text-secondary)"
+                      }}
+                    >
+                      {appDefaults.source === "database"
+                        ? t("apps.defaultsSourceDb")
+                        : t("apps.defaultsSourceConfig")}
+                    </span>
+                  </div>
+                  <p className="mt-1 text-sm" style={{ color: "var(--text-secondary)" }}>
+                    {t("apps.defaultsSubtitle")}
+                  </p>
+                  {!appDefaults.can_edit && (
+                    <p className="mt-1.5 text-xs" style={{ color: "var(--warning)" }}>
+                      {t("apps.defaultsReadOnlyNote")}
+                    </p>
+                  )}
+                </div>
+              </div>
+
+              <div>
+                <div className="mb-2 text-xs font-semibold" style={{ color: "var(--text-secondary)" }}>
+                  {t("apps.defaultsLoginTitle")}
+                </div>
+                <div className="grid gap-3 md:grid-cols-3">
+                  {policyOptions.map((opt) => {
+                    const selected = appDefaults.default_login_policy === opt.value;
+                    const disabled = savingDefaults || !appDefaults.can_edit;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        disabled={disabled}
+                        aria-pressed={selected}
+                        onClick={() =>
+                          void handleUpdateAppDefaults({ default_login_policy: opt.value })
+                        }
+                        className="rounded-lg p-3.5 text-left transition-colors"
+                        style={{
+                          backgroundColor: selected
+                            ? "var(--accent-soft)"
+                            : "var(--bg-surface-muted)",
+                          border: selected
+                            ? "1px solid var(--accent)"
+                            : "1px solid var(--border-subtle)",
+                          opacity: !appDefaults.can_edit && !selected ? 0.7 : 1,
+                          cursor: savingDefaults
+                            ? "wait"
+                            : appDefaults.can_edit
+                              ? "pointer"
+                              : "not-allowed"
+                        }}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span
+                            className="text-sm font-medium"
+                            style={{
+                              color: selected ? "var(--accent-text)" : "var(--text-primary)"
+                            }}
+                          >
+                            {opt.label}
+                          </span>
+                          {selected && (
+                            <Check
+                              className="h-4 w-4 shrink-0"
+                              style={{ color: "var(--accent-text)" }}
+                            />
+                          )}
+                        </div>
+                        <p className="mt-1 text-xs" style={{ color: "var(--text-secondary)" }}>
+                          {opt.desc}
+                        </p>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div>
+                <div className="mb-2 text-xs font-semibold" style={{ color: "var(--text-secondary)" }}>
+                  {t("apps.defaultsRegTitle")}
+                </div>
+                <div className="grid gap-3 md:grid-cols-2">
+                  {registrationOptions.map((opt) => {
+                    const selected = appDefaults.default_registration_policy === opt.value;
+                    const disabled = savingDefaults || !appDefaults.can_edit;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        disabled={disabled}
+                        aria-pressed={selected}
+                        onClick={() =>
+                          void handleUpdateAppDefaults({ default_registration_policy: opt.value })
+                        }
+                        className="rounded-lg p-3.5 text-left transition-colors"
+                        style={{
+                          backgroundColor: selected
+                            ? "var(--accent-soft)"
+                            : "var(--bg-surface-muted)",
+                          border: selected
+                            ? "1px solid var(--accent)"
+                            : "1px solid var(--border-subtle)",
+                          opacity: !appDefaults.can_edit && !selected ? 0.7 : 1,
+                          cursor: savingDefaults
+                            ? "wait"
+                            : appDefaults.can_edit
+                              ? "pointer"
+                              : "not-allowed"
+                        }}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span
+                            className="text-sm font-medium"
+                            style={{
+                              color: selected ? "var(--accent-text)" : "var(--text-primary)"
+                            }}
+                          >
+                            {opt.label}
+                          </span>
+                          {selected && (
+                            <Check
+                              className="h-4 w-4 shrink-0"
+                              style={{ color: "var(--accent-text)" }}
+                            />
+                          )}
+                        </div>
+                        <p className="mt-1 text-xs" style={{ color: "var(--text-secondary)" }}>
+                          {opt.desc}
+                        </p>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </section>
+          )}
+
           {apps.map((app) => (
             <section key={app.app_id} className="surface-card p-6 space-y-5">
               <div className="flex flex-wrap items-start justify-between gap-4">

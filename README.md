@@ -45,6 +45,8 @@ Self-hosted deployments can rebrand the entire authentication experience at runt
 | `CITADEL_BRAND_SUBTITLE` | `Single Sign-On Gate` | Secondary caption shown on sign-in pages |
 | `CITADEL_MAIL_BRAND_NAME` | `CITADEL_BRAND_NAME` | Brand label used in outbound OTP email subjects and bodies |
 | `CITADEL_MAIL_FROM` | `<brand> <noreply@example.com>` | RFC 5322 `From` header for outbound OTP emails |
+| `CITADEL_DEFAULT_APP_LOGIN_POLICY` | `grant_required` | Fallback default login policy (`grant_required`, `open`, `disabled`) applied when a brand-new app registers (overridable at runtime in `/apps`) |
+| `CITADEL_DEFAULT_APP_REGISTRATION_POLICY` | `disabled` | Fallback default self-registration policy (`disabled`, `open`) applied when a brand-new app registers (overridable at runtime in `/apps`) |
 
 ## Local Development & Verification
 

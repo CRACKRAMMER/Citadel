@@ -323,3 +323,108 @@ func TestSecurityAuditRemediationSuite(t *testing.T) {
 		t.Fatalf("/assets/app.js expected 200 immutable, got %d cc=%q", recAssetFile.Code, recAssetFile.Header().Get("Cache-Control"))
 	}
 }
+
+func TestNewAppDefaultPolicies(t *testing.T) {
+	srv, st, cfg := newTestServer(t)
+	super := seedUser(t, st, "super-defaults@example.com", "SuperPass!123", store.GlobalRoleSuperAdmin)
+	subAdmin := seedUser(t, st, "sub-defaults@example.com", "SubPass!123", store.GlobalRoleAdmin)
+
+	superCookie, superCSRF := loginCookieAndCSRF(t, srv, super.Email, "SuperPass!123")
+	subCookie, subCSRF := loginCookieAndCSRF(t, srv, subAdmin.Email, "SubPass!123")
+
+	// 1. Brand-new app self-reporting open/open must be overridden by Citadel defaults (grant_required / disabled)
+	regFirst := httptest.NewRequest(http.MethodPost, "/internal/v1/apps/register", strings.NewReader(`{
+		"app_id":"freshapp",
+		"name":"Fresh App",
+		"upstream_url":"http://127.0.0.1:9101",
+		"login_policy":"open",
+		"registration_policy":"open"
+	}`))
+	regFirst.Header.Set("Authorization", "Bearer "+cfg.InternalSecret)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, regFirst)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("register freshapp: %d %s", rec.Code, rec.Body.String())
+	}
+	var regResp struct {
+		LoginPolicy        string `json:"login_policy"`
+		RegistrationPolicy string `json:"registration_policy"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &regResp); err != nil {
+		t.Fatalf("decode register resp: %v", err)
+	}
+	if regResp.LoginPolicy != store.LoginPolicyGrantRequired || regResp.RegistrationPolicy != store.RegistrationPolicyDisabled {
+		t.Fatalf("expected defaults grant_required/disabled, got %+v", regResp)
+	}
+
+	// 2. Non-super_admin can read defaults (can_edit=false) but cannot modify them (403)
+	getSub := httptest.NewRequest(http.MethodGet, "/api/v1/admin/settings/app-defaults", nil)
+	getSub.AddCookie(subCookie)
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, getSub)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("sub-admin GET app-defaults expected 200, got %d %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"can_edit":false`) {
+		t.Fatalf("expected can_edit:false for sub-admin, got %s", rec.Body.String())
+	}
+
+	putSub := httptest.NewRequest(http.MethodPut, "/api/v1/admin/settings/app-defaults", strings.NewReader(`{"default_login_policy":"open","default_registration_policy":"open"}`))
+	putSub.Header.Set("Content-Type", "application/json")
+	putSub.Header.Set("X-CSRF-Token", subCSRF)
+	putSub.AddCookie(subCookie)
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, putSub)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("sub-admin PUT app-defaults expected 403, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 3. super_admin updates defaults -> affects only NEW apps, never existing apps
+	putSuper := httptest.NewRequest(http.MethodPut, "/api/v1/admin/settings/app-defaults", strings.NewReader(`{"default_login_policy":"open","default_registration_policy":"open"}`))
+	putSuper.Header.Set("Content-Type", "application/json")
+	putSuper.Header.Set("X-CSRF-Token", superCSRF)
+	putSuper.AddCookie(superCookie)
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, putSuper)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("super_admin PUT app-defaults expected 200, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Existing app freshapp must keep its existing grant_required/disabled even after re-registering
+	reReg := httptest.NewRequest(http.MethodPost, "/internal/v1/apps/register", strings.NewReader(`{
+		"app_id":"freshapp",
+		"name":"Fresh App v2",
+		"upstream_url":"http://127.0.0.1:9101",
+		"login_policy":"open",
+		"registration_policy":"open"
+	}`))
+	reReg.Header.Set("Authorization", "Bearer "+cfg.InternalSecret)
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, reReg)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("re-register freshapp: %d %s", rec.Code, rec.Body.String())
+	}
+	existingApp, _ := st.GetAppByID(context.Background(), "freshapp")
+	if existingApp.LoginPolicy != store.LoginPolicyGrantRequired || existingApp.RegistrationPolicy != store.RegistrationPolicyDisabled {
+		t.Fatalf("existing app policies should not change when defaults change, got login=%s reg=%s", existingApp.LoginPolicy, existingApp.RegistrationPolicy)
+	}
+
+	// Brand-new app secondapp gets the updated DB defaults (open/open) even if it self-reports disabled
+	regSecond := httptest.NewRequest(http.MethodPost, "/internal/v1/apps/register", strings.NewReader(`{
+		"app_id":"secondapp",
+		"name":"Second App",
+		"upstream_url":"http://127.0.0.1:9102",
+		"login_policy":"disabled",
+		"registration_policy":"disabled"
+	}`))
+	regSecond.Header.Set("Authorization", "Bearer "+cfg.InternalSecret)
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, regSecond)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("register secondapp: %d %s", rec.Code, rec.Body.String())
+	}
+	secondApp, _ := st.GetAppByID(context.Background(), "secondapp")
+	if secondApp.LoginPolicy != store.LoginPolicyOpen || secondApp.RegistrationPolicy != store.RegistrationPolicyOpen {
+		t.Fatalf("expected secondapp to inherit DB defaults open/open, got login=%s reg=%s", secondApp.LoginPolicy, secondApp.RegistrationPolicy)
+	}
+}

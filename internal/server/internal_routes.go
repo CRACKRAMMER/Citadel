@@ -93,6 +93,23 @@ func (s *Server) handleInternalAppRegister(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	existing, err := s.store.GetAppByID(r.Context(), candidate.AppID)
+	if err != nil {
+		writeInternalError(w, "lookup_failed", "failed to inspect existing application", err)
+		return
+	}
+	appliedDefaults := false
+	if existing == nil {
+		defLogin, defReg, _, defErr := s.effectiveAppDefaults(r.Context())
+		if defErr != nil {
+			writeInternalError(w, "defaults_failed", "failed to resolve default app policies", defErr)
+			return
+		}
+		candidate.LoginPolicy = defLogin
+		candidate.RegistrationPolicy = defReg
+		appliedDefaults = true
+	}
+
 	saved, err := s.store.RegisterApp(r.Context(), candidate, preservePolicy)
 	if err != nil {
 		writeInternalError(w, "register_failed", "failed to register application", err)
@@ -114,9 +131,11 @@ func (s *Server) handleInternalAppRegister(w http.ResponseWriter, r *http.Reques
 	}
 
 	s.recordAudit(r.Context(), r, nil, "app.register", saved.AppID, nil, map[string]any{
-		"name":         saved.Name,
-		"admin_path":   saved.AdminPath,
-		"login_policy": saved.LoginPolicy,
+		"name":                saved.Name,
+		"admin_path":          saved.AdminPath,
+		"login_policy":        saved.LoginPolicy,
+		"registration_policy": saved.RegistrationPolicy,
+		"applied_defaults":    appliedDefaults,
 	})
 
 	regAt := time.Now().UTC()
@@ -124,10 +143,11 @@ func (s *Server) handleInternalAppRegister(w http.ResponseWriter, r *http.Reques
 		regAt = *saved.LastRegisteredAt
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"app_id":          saved.AppID,
-		"oauth_client_id": saved.OAuthClientID,
-		"login_policy":    saved.LoginPolicy,
-		"registered_at":   regAt.UTC().Format(time.RFC3339),
+		"app_id":              saved.AppID,
+		"oauth_client_id":     saved.OAuthClientID,
+		"login_policy":        saved.LoginPolicy,
+		"registration_policy": saved.RegistrationPolicy,
+		"registered_at":       regAt.UTC().Format(time.RFC3339),
 	})
 }
 

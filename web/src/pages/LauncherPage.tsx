@@ -8,7 +8,8 @@ import {
   Lock,
   RefreshCw,
   ShieldAlert,
-  ShieldCheck
+  ShieldCheck,
+  X
 } from "lucide-react";
 import { api, type AuthMeResponse, type LauncherApp } from "../lib/api";
 import { sanitizeSafeUrl, useBranding } from "../lib/branding";
@@ -69,7 +70,35 @@ export function LauncherPage({ me, onNavigate }: LauncherPageProps) {
     };
   };
 
-  const hasLegacySource = Boolean(me.user?.legacy_source);
+  const mfaDismissKey = me.user?.id
+    ? `citadel-mfa-reminder-dismissed:${me.user.id}`
+    : "citadel-mfa-reminder-dismissed";
+  const [mfaDismissed, setMfaDismissed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(mfaDismissKey) === "1";
+    } catch {
+      return false;
+    }
+  });
+
+  useEffect(() => {
+    try {
+      setMfaDismissed(localStorage.getItem(mfaDismissKey) === "1");
+    } catch {
+      setMfaDismissed(false);
+    }
+  }, [mfaDismissKey]);
+
+  const handleDismissMfaReminder = () => {
+    setMfaDismissed(true);
+    try {
+      localStorage.setItem(mfaDismissKey, "1");
+    } catch {
+      // Ignore storage write errors.
+    }
+  };
+
+  const showMfaReminder = !me.totp_enabled && (me.passkey_count ?? 0) === 0 && !mfaDismissed;
 
   return (
     <div className="space-y-6">
@@ -91,8 +120,8 @@ export function LauncherPage({ me, onNavigate }: LauncherPageProps) {
         </button>
       </div>
 
-      {/* Security posture reminder */}
-      {(!me.totp_enabled || (me.passkey_count ?? 0) === 0) && (
+      {/* Security posture reminder (only when neither TOTP nor Passkey is configured, dismissible) */}
+      {showMfaReminder && (
         <div
           className="surface-card flex flex-wrap items-center justify-between gap-4 p-4"
           style={{
@@ -100,27 +129,35 @@ export function LauncherPage({ me, onNavigate }: LauncherPageProps) {
             borderColor: "color-mix(in srgb, var(--warning) 35%, transparent)"
           }}
         >
-          <div className="flex items-start gap-3">
+          <div className="flex min-w-0 flex-1 items-start gap-3">
             <ShieldAlert className="mt-0.5 h-5 w-5 shrink-0" style={{ color: "var(--warning)" }} />
-            <div className="text-sm">
+            <div className="min-w-0 text-sm">
               <div className="font-medium">{t("launcher.mfaReminderTitle")}</div>
               <p className="mt-0.5 text-xs" style={{ color: "var(--text-secondary)" }}>
-                {!me.totp_enabled && `${t("launcher.mfaNoTotp")} `}
-                {(me.passkey_count ?? 0) === 0 &&
-                  (hasLegacySource
-                    ? t("launcher.mfaLegacyPasskey", { brand: branding.name })
-                    : t("launcher.mfaNoPasskey"))}
+                {t("launcher.mfaNoMfaDesc", { brand: branding.name })}
               </p>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={() => onNavigate("/security")}
-            className="citadel-btn-secondary text-xs"
-          >
-            <KeyRound className="h-3.5 w-3.5" />
-            <span>{t("launcher.goSecurity")}</span>
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => onNavigate("/security")}
+              className="citadel-btn-secondary text-xs"
+            >
+              <KeyRound className="h-3.5 w-3.5" />
+              <span>{t("launcher.goSecurity")}</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleDismissMfaReminder}
+              aria-label={t("launcher.mfaDismiss")}
+              title={t("launcher.mfaDismiss")}
+              className="inline-flex h-8 w-8 items-center justify-center rounded-md transition-colors hover:bg-[var(--bg-surface-hover)]"
+              style={{ color: "var(--text-secondary)" }}
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
         </div>
       )}
 

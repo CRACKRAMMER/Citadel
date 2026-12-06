@@ -1670,3 +1670,36 @@ func (p *PostgresStore) VerifyAndConsumeEmailCode(ctx context.Context, email, pu
 	}
 	return tx.Commit(ctx)
 }
+
+func (p *PostgresStore) GetSystemSetting(ctx context.Context, key string) (string, bool, error) {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return "", false, nil
+	}
+	var val string
+	err := p.pool.QueryRow(ctx, `
+		SELECT value FROM citadel.system_settings WHERE key = $1
+	`, key).Scan(&val)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return val, true, nil
+}
+
+func (p *PostgresStore) SetSystemSetting(ctx context.Context, key, value string) error {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return errors.New("setting key is required")
+	}
+	_, err := p.pool.Exec(ctx, `
+		INSERT INTO citadel.system_settings (key, value, updated_at)
+		VALUES ($1, $2, now())
+		ON CONFLICT (key) DO UPDATE SET
+			value = EXCLUDED.value,
+			updated_at = now()
+	`, key, strings.TrimSpace(value))
+	return err
+}

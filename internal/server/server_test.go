@@ -1299,6 +1299,9 @@ func TestOAuthRevokeFlow(t *testing.T) {
 	if regRec.Code != http.StatusOK {
 		t.Fatalf("register omnivault: %d %s", regRec.Code, regRec.Body.String())
 	}
+	if _, err := st.UpdateAppLoginPolicy(context.Background(), "omnivault", store.LoginPolicyOpen); err != nil {
+		t.Fatalf("open omnivault login policy: %v", err)
+	}
 
 	issuePair := func() (string, string) {
 		verifier := "desktop-pkce-verifier-0123456789abcdefghijklmnopqrstuvwxyz"
@@ -1465,6 +1468,9 @@ func TestAuthMeSanitizesRedirect(t *testing.T) {
 	srv.Handler().ServeHTTP(regRec, regReq)
 	if regRec.Code != http.StatusOK {
 		t.Fatalf("register omnivault: %d %s", regRec.Code, regRec.Body.String())
+	}
+	if _, err := st.UpdateAppLoginPolicy(context.Background(), "omnivault", store.LoginPolicyOpen); err != nil {
+		t.Fatalf("open omnivault login policy: %v", err)
 	}
 
 	cases := []struct {

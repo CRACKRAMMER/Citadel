@@ -623,7 +623,6 @@ export function SecurityPage({ me, onRefreshMe }: SecurityPageProps) {
           <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" />
           <span>
             {t("sec.pk.migrationNote", {
-              host: branding.public_host || window.location.host,
               brand: branding.name
             })}
           </span>

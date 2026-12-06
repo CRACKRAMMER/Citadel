@@ -807,6 +807,118 @@ func (s *Server) handleAdminUpdateAppPolicy(w http.ResponseWriter, r *http.Reque
 	writeJSON(w, http.StatusOK, map[string]any{"app": app})
 }
 
+func (s *Server) effectiveAppDefaults(ctx context.Context) (string, string, string, error) {
+	loginDef := strings.ToLower(strings.TrimSpace(s.cfg.DefaultAppLoginPolicy))
+	switch loginDef {
+	case store.LoginPolicyOpen, store.LoginPolicyGrantRequired, store.LoginPolicyDisabled:
+	default:
+		loginDef = store.LoginPolicyGrantRequired
+	}
+	regDef := strings.ToLower(strings.TrimSpace(s.cfg.DefaultAppRegistrationPolicy))
+	switch regDef {
+	case store.RegistrationPolicyOpen, store.RegistrationPolicyDisabled:
+	default:
+		regDef = store.RegistrationPolicyDisabled
+	}
+
+	source := "config"
+	if v, ok, err := s.store.GetSystemSetting(ctx, store.SettingKeyDefaultAppLoginPolicy); err != nil {
+		return "", "", "", err
+	} else if ok {
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case store.LoginPolicyOpen, store.LoginPolicyGrantRequired, store.LoginPolicyDisabled:
+			loginDef = strings.ToLower(strings.TrimSpace(v))
+			source = "database"
+		}
+	}
+	if v, ok, err := s.store.GetSystemSetting(ctx, store.SettingKeyDefaultAppRegistrationPolicy); err != nil {
+		return "", "", "", err
+	} else if ok {
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case store.RegistrationPolicyOpen, store.RegistrationPolicyDisabled:
+			regDef = strings.ToLower(strings.TrimSpace(v))
+			source = "database"
+		}
+	}
+	return loginDef, regDef, source, nil
+}
+
+func (s *Server) handleAdminGetAppDefaults(w http.ResponseWriter, r *http.Request) {
+	actor := principalFromContext(r.Context()).User
+	loginDef, regDef, source, err := s.effectiveAppDefaults(r.Context())
+	if err != nil {
+		writeInternalError(w, "load_failed", "加载新应用默认策略失败", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"default_login_policy":        loginDef,
+		"default_registration_policy": regDef,
+		"source":                      source,
+		"can_edit":                    actor.GlobalRole == store.GlobalRoleSuperAdmin,
+	})
+}
+
+type updateAppDefaultsRequest struct {
+	DefaultLoginPolicy        string `json:"default_login_policy"`
+	DefaultRegistrationPolicy string `json:"default_registration_policy"`
+}
+
+func (s *Server) handleAdminUpdateAppDefaults(w http.ResponseWriter, r *http.Request) {
+	actor := principalFromContext(r.Context()).User
+	if actor.GlobalRole != store.GlobalRoleSuperAdmin {
+		writeError(w, http.StatusForbidden, "forbidden", "仅 super_admin 可修改新应用默认策略")
+		return
+	}
+	var req updateAppDefaultsRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", "invalid JSON payload")
+		return
+	}
+	loginDef := strings.ToLower(strings.TrimSpace(req.DefaultLoginPolicy))
+	regDef := strings.ToLower(strings.TrimSpace(req.DefaultRegistrationPolicy))
+	if loginDef == "" && regDef == "" {
+		writeError(w, http.StatusBadRequest, "missing_policy", "default_login_policy or default_registration_policy is required")
+		return
+	}
+	curLogin, curReg, _, err := s.effectiveAppDefaults(r.Context())
+	if err != nil {
+		writeInternalError(w, "load_failed", "加载当前默认策略失败", err)
+		return
+	}
+	if loginDef == "" {
+		loginDef = curLogin
+	}
+	if regDef == "" {
+		regDef = curReg
+	}
+	if loginDef != store.LoginPolicyOpen && loginDef != store.LoginPolicyGrantRequired && loginDef != store.LoginPolicyDisabled {
+		writeError(w, http.StatusBadRequest, "invalid_login_policy", "default_login_policy must be open, grant_required, or disabled")
+		return
+	}
+	if regDef != store.RegistrationPolicyOpen && regDef != store.RegistrationPolicyDisabled {
+		writeError(w, http.StatusBadRequest, "invalid_registration_policy", "default_registration_policy must be open or disabled")
+		return
+	}
+	if err := s.store.SetSystemSetting(r.Context(), store.SettingKeyDefaultAppLoginPolicy, loginDef); err != nil {
+		writeInternalError(w, "update_failed", "保存默认登录策略失败", err)
+		return
+	}
+	if err := s.store.SetSystemSetting(r.Context(), store.SettingKeyDefaultAppRegistrationPolicy, regDef); err != nil {
+		writeInternalError(w, "update_failed", "保存默认注册策略失败", err)
+		return
+	}
+	s.recordAudit(r.Context(), r, actor, "settings.app_defaults_update", "", nil, map[string]any{
+		"default_login_policy":        loginDef,
+		"default_registration_policy": regDef,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"default_login_policy":        loginDef,
+		"default_registration_policy": regDef,
+		"source":                      "database",
+		"can_edit":                    true,
+	})
+}
+
 type updateAppPortalRequest struct {
 	PublicVisible   *bool                `json:"public_visible"`
 	PublicSortOrder *int                 `json:"public_sort_order"`

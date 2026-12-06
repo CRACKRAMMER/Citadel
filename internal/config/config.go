@@ -63,9 +63,11 @@ type Config struct {
 	BackgroundImageURL string
 
 	// Self-registration & email OTP verification
-	AllowRegistration           bool
-	AllowStandaloneRegistration bool
-	MailProvider            string
+	AllowRegistration              bool
+	AllowStandaloneRegistration    bool
+	DefaultAppLoginPolicy          string
+	DefaultAppRegistrationPolicy   string
+	MailProvider                   string
 	MailFrom                string
 	MailBrandName           string
 	ResendAPIKey            string
@@ -251,34 +253,49 @@ func Load(requireSecrets bool) (*Config, error) {
 	}
 	trustedProxies := parseTrustedProxies(os.Getenv("CITADEL_TRUSTED_PROXIES"))
 
+	defaultAppLoginPolicy := strings.ToLower(strings.TrimSpace(os.Getenv("CITADEL_DEFAULT_APP_LOGIN_POLICY")))
+	switch defaultAppLoginPolicy {
+	case "open", "grant_required", "disabled":
+	default:
+		defaultAppLoginPolicy = "grant_required"
+	}
+	defaultAppRegPolicy := strings.ToLower(strings.TrimSpace(os.Getenv("CITADEL_DEFAULT_APP_REGISTRATION_POLICY")))
+	switch defaultAppRegPolicy {
+	case "open", "disabled":
+	default:
+		defaultAppRegPolicy = "disabled"
+	}
+
 	return &Config{
-		DatabaseURL:                 strings.TrimSpace(os.Getenv("DATABASE_URL")),
-		MasterKey:                   masterKey,
-		HasMasterKey:                hasMasterKey,
-		SessionSecret:               sessKey,
-		InternalSecret:              internalSecret,
-		HeaderHMACSecret:            headerHMACSecret,
-		PublicURL:                   publicURL,
-		InternalURL:                 internalURL,
-		ListenAddr:                  listenAddr,
-		ExtraListenAddrs:            extraAddrs,
-		AutoDockerBridge:            getEnvBool("CITADEL_AUTO_DOCKER_BRIDGE", false),
-		ManifestsDir:                strings.TrimSpace(os.Getenv("CITADEL_MANIFESTS_DIR")),
-		WebAuthnRPID:                rpID,
-		WebAuthnOrigins:             origins,
-		CORSExtraOrigins:            corsExtraOrigins,
-		TrustedIPHeader:             trustedIPHeader,
-		TrustedProxies:              trustedProxies,
-		DevMode:                     devMode,
-		BrandName:                   brandName,
-		BrandMark:                   brandMark,
-		BrandLogoURL:                brandLogoURL,
-		BrandFaviconURL:             brandFaviconURL,
-		BrandSubtitle:               brandSubtitle,
-		DefaultBackground:           defaultBg,
-		BackgroundImageURL:          brandBgURL,
-		AllowRegistration:           getEnvBool("CITADEL_ALLOW_REGISTRATION", false),
-		AllowStandaloneRegistration: getEnvBool("CITADEL_ALLOW_STANDALONE_REGISTRATION", false),
+		DatabaseURL:                  strings.TrimSpace(os.Getenv("DATABASE_URL")),
+		MasterKey:                    masterKey,
+		HasMasterKey:                 hasMasterKey,
+		SessionSecret:                sessKey,
+		InternalSecret:               internalSecret,
+		HeaderHMACSecret:             headerHMACSecret,
+		PublicURL:                    publicURL,
+		InternalURL:                  internalURL,
+		ListenAddr:                   listenAddr,
+		ExtraListenAddrs:             extraAddrs,
+		AutoDockerBridge:             getEnvBool("CITADEL_AUTO_DOCKER_BRIDGE", false),
+		ManifestsDir:                 strings.TrimSpace(os.Getenv("CITADEL_MANIFESTS_DIR")),
+		WebAuthnRPID:                 rpID,
+		WebAuthnOrigins:              origins,
+		CORSExtraOrigins:             corsExtraOrigins,
+		TrustedIPHeader:              trustedIPHeader,
+		TrustedProxies:               trustedProxies,
+		DevMode:                      devMode,
+		BrandName:                    brandName,
+		BrandMark:                    brandMark,
+		BrandLogoURL:                 brandLogoURL,
+		BrandFaviconURL:              brandFaviconURL,
+		BrandSubtitle:                brandSubtitle,
+		DefaultBackground:            defaultBg,
+		BackgroundImageURL:           brandBgURL,
+		AllowRegistration:            getEnvBool("CITADEL_ALLOW_REGISTRATION", false),
+		AllowStandaloneRegistration:  getEnvBool("CITADEL_ALLOW_STANDALONE_REGISTRATION", false),
+		DefaultAppLoginPolicy:        defaultAppLoginPolicy,
+		DefaultAppRegistrationPolicy: defaultAppRegPolicy,
 		MailProvider:            mailProvider,
 		MailFrom:                getEnvOr("CITADEL_MAIL_FROM", fmt.Sprintf("%s <noreply@example.com>", brandName)),
 		MailBrandName:           mailBrandName,

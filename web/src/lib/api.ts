@@ -71,6 +71,13 @@ export interface AppDefinition {
   health_status: "healthy" | "unhealthy" | "unknown";
 }
 
+export interface AppDefaultsResponse {
+  default_login_policy: AppDefinition["login_policy"];
+  default_registration_policy: AppDefinition["registration_policy"];
+  source: "config" | "database";
+  can_edit: boolean;
+}
+
 export interface LauncherApp extends AppDefinition {
   allow_login: boolean;
   allow_admin: boolean;
@@ -379,6 +386,20 @@ export const api = {
 
   adminListApps(): Promise<{ apps: AppDefinition[] }> {
     return request("/api/v1/admin/apps");
+  },
+
+  adminGetAppDefaults(): Promise<AppDefaultsResponse> {
+    return request("/api/v1/admin/settings/app-defaults");
+  },
+
+  adminUpdateAppDefaults(payload: {
+    default_login_policy?: AppDefinition["login_policy"];
+    default_registration_policy?: AppDefinition["registration_policy"];
+  }): Promise<AppDefaultsResponse> {
+    return request("/api/v1/admin/settings/app-defaults", {
+      method: "PUT",
+      body: JSON.stringify(payload)
+    });
   },
 
   adminUpdateAppPolicy(
